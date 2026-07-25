@@ -17,12 +17,13 @@ from src.api.main import create_app
 from src.models.schemas import (
     CoverLetter,
     JobRequirements,
+    SourceDocument,
     TailoredCV,
     ValidationFlag,
     ValidationResult,
 )
 from src.agents import job_analysis, review, tailoring, tailoring_graph, validation
-from src.utils import auth_store, document_store, profile_store
+from src.utils import auth_store, document_store, profile_store, run_store
 
 
 @pytest.fixture
@@ -71,8 +72,11 @@ def _business_routes():
 def test_unauthenticated_business_route_is_401(app_client, method, path):
     # A newly added unprotected route fails this suite (the table is enumerated,
     # not hand-listed) — the whole point of the router-level dependency (§14.8).
-    concrete = path.replace("{profile_id}", "p1").replace("{tailor_id}", "t1").replace(
-        "{job_id}", "j1"
+    concrete = (
+        path.replace("{profile_id}", "p1")
+        .replace("{tailor_id}", "t1")
+        .replace("{job_id}", "j1")
+        .replace("{run_id}", "r1")
     )
     app_client.cookies.clear()
     resp = app_client.request(method, concrete)
@@ -127,6 +131,29 @@ def test_cross_account_document_and_review_are_404(app_client, two_accounts, sam
     _cookie(app_client, b_cookie)
     assert app_client.get("/document/b-tailor").status_code == 200
     assert app_client.get("/tailor/b-tailor/review").status_code == 200
+
+
+def test_cross_account_staged_github_is_404(app_client, two_accounts):
+    """B's staged GitHub document cannot be read or edited by A (Phase 9)."""
+    a_cookie, b_cookie = two_accounts
+    document = SourceDocument(
+        id="github:bob", source_type="github", raw_text="\n### Repository: bob/x"
+    )
+    run_store.save_source_file(
+        "b@example.com",
+        "b-run",
+        "github",
+        "github.json",
+        document.model_dump_json(indent=2).encode("utf-8"),
+    )
+
+    _cookie(app_client, a_cookie)
+    assert app_client.put("/github/b-run", json={"raw_text": "mine now"}).status_code == 404
+    # A's failed edit left B's document exactly as it was.
+    _cookie(app_client, b_cookie)
+    resp = app_client.put("/github/b-run", json={"raw_text": "edited by b"})
+    assert resp.status_code == 200
+    assert resp.json()["source_id"] == "github:bob"
 
 
 def test_traversal_ids_are_rejected_before_disk(app_client, two_accounts):

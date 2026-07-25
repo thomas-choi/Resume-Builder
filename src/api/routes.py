@@ -18,7 +18,11 @@ from src.agents.tailoring_graph import build_tailoring_graph
 from src.api.deps import current_user
 from src.models.schemas import CareerProfile, ReviewDecision, SourceDocument, User
 from src.tools.docx_reader import read_docx
-from src.tools.github_client import fetch_github_profile, free_text_source
+from src.tools.github_client import (
+    fetch_github_profile,
+    free_text_source,
+    split_repo_sections,
+)
 from src.tools.linkedin_export import read_linkedin_export
 from src.tools.pdf_reader import read_pdf
 from src.utils import auth_store, document_store, profile_store, run_store
@@ -144,6 +148,61 @@ def _load_linkedin_export(
     return doc, run_store.source_entry("linkedin", stored, data, source_id=doc.id)
 
 
+# A staged GitHub document is edited by hand before it is ingested; this ceiling
+# rejects a pathological paste before it reaches the extraction LLM.
+_MAX_GITHUB_DOC_BYTES = 1024 * 1024
+
+_GITHUB_DOC_NAME = "github.json"
+
+
+def _staged_github_path(email: str, run_id: str) -> Path:
+    """Path of the staged GitHub document for a run (never resolved outside it).
+
+    Raises:
+        HTTPException: 400 when ``run_id`` would escape the caller's own root.
+    """
+    try:
+        return run_store.sources_dir(email, run_id) / "github" / _GITHUB_DOC_NAME
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _repo_count(raw_text: str) -> int:
+    """How many repositories a rendered GitHub document describes."""
+    return len(split_repo_sections(raw_text)[1])
+
+
+def _read_staged_github(
+    email: str, run_id: str, missing_status: int = 404
+) -> tuple[Path, SourceDocument]:
+    """Load a run's staged GitHub document from the archive.
+
+    The path is built from the *caller's* root, so a run belonging to another
+    account is simply not found here — the same ``404`` as one that never
+    existed (§14.8).
+
+    Args:
+        email: The owner's email (the account root to read under).
+        run_id: The staged run id.
+        missing_status: Status for "nothing staged" — ``404`` when the document
+            *is* the addressed resource (``PUT /github/{run_id}``), ``400`` on
+            ``/ingest``, where the caller asked to use something that was never
+            staged.
+
+    Raises:
+        HTTPException: 400 for an escaping run id, ``missing_status`` when
+            nothing was staged for that run, 500 when the archived file is
+            unreadable.
+    """
+    path = _staged_github_path(email, run_id)
+    if not path.exists():
+        raise HTTPException(missing_status, f"no staged GitHub data for run {run_id}")
+    try:
+        return path, SourceDocument.model_validate_json(path.read_bytes())
+    except ValueError as exc:
+        raise HTTPException(500, f"staged GitHub data for run {run_id} is unreadable") from exc
+
+
 def _warning_text(error: dict) -> str:
     """One skipped item, as a single line for the SSE `warning` stream."""
     subject = error.get("repo") or error.get("source") or "source"
@@ -155,12 +214,118 @@ def healthz() -> dict:
     return {"status": "ok"}
 
 
+@router.post("/github/load")
+async def load_github(
+    github_username: str = Form(...),
+    github_token: str | None = Form(default=None),
+    job_id: str | None = Form(default=None),
+    user: User = Depends(current_user),
+) -> dict:
+    """Fetch a GitHub footprint and stage it for review, without ingesting it.
+
+    This is the first half of what `POST /ingest` used to do alone: the
+    assembled document is archived at
+    `<user root>/sources/{run_id}/github/github.json` and handed back so the
+    person can read it — and, via `PUT /github/{run_id}`, correct it — *before*
+    an LLM sees it. `POST /ingest` with `use_staged_github` then consumes
+    exactly what is on disk.
+
+    The returned `run_id` is the run the caller should ingest under: pass it as
+    `job_id` to `/ingest` so the GitHub document, the CV uploads, the manifest
+    and the output copy all land in one run directory.
+
+    `github_token` follows the same rules as on `/ingest`: used for this request
+    only, never archived, never written to the manifest, never logged.
+    """
+    email = user.email
+    username = github_username.strip()
+    if not username:
+        raise HTTPException(400, "github_username must not be empty")
+    run_id = job_id or uuid.uuid4().hex[:12]
+    set_run_id(run_id)
+    set_user(auth_store.uid(email))
+    # Reject an escaping run id before the network call, not after.
+    _staged_github_path(email, run_id)
+    token = (github_token or "").strip() or None
+
+    document = await anyio.to_thread.run_sync(
+        partial(fetch_github_profile, username, token=token)
+    )
+    data = document.model_dump_json(indent=2).encode("utf-8")
+    path = run_store.save_source_file(email, run_id, "github", _GITHUB_DOC_NAME, data)
+    run_store.write_manifest(
+        email,
+        run_id,
+        [run_store.source_entry("github", path, data, source_id=document.id)],
+    )
+    return {
+        "run_id": run_id,
+        "source_id": document.id,
+        "username": username,
+        "raw_text": document.raw_text,
+        "size_bytes": len(document.raw_text.encode("utf-8")),
+        "repo_count": _repo_count(document.raw_text),
+    }
+
+
+class GitHubSourceEdit(BaseModel):
+    raw_text: str
+
+
+@router.put("/github/{run_id}")
+def save_github_source(
+    run_id: str, edit: GitHubSourceEdit, user: User = Depends(current_user)
+) -> dict:
+    """Persist a human's edit of a staged GitHub document.
+
+    Only `raw_text` is written: `id`, `source_type` and `stored_path` stay as
+    the server wrote them, so an edit cannot re-label the document or point
+    extraction at another file. The as-fetched copy is preserved beside it as
+    `github.raw.json` before the first edit and kept from then on, so what
+    GitHub actually returned remains auditable however many times the document
+    is edited or later pruned.
+
+    Raises:
+        HTTPException: 400 for an escaping run id, an empty document, or one
+            over 1 MiB; 404 when nothing is staged for that run (including a
+            run belonging to another account).
+    """
+    email = user.email
+    path, document = _read_staged_github(email, run_id)
+    raw_text = edit.raw_text
+    if not raw_text.strip():
+        raise HTTPException(400, "an empty GitHub document has nothing to extract")
+    encoded = raw_text.encode("utf-8")
+    if len(encoded) > _MAX_GITHUB_DOC_BYTES:
+        raise HTTPException(
+            400,
+            f"GitHub document is {len(encoded)} bytes, over the "
+            f"{_MAX_GITHUB_DOC_BYTES}-byte limit",
+        )
+    set_run_id(run_id)
+    set_user(auth_store.uid(email))
+
+    run_store.save_edited_source_document(path, raw_text)
+    entry = run_store.source_entry(
+        "github", path, path.read_bytes(), source_id=document.id
+    )
+    run_store.update_source_entry(email, run_id, document.id, entry)
+    return {
+        "run_id": run_id,
+        "source_id": document.id,
+        "size_bytes": len(encoded),
+        "sha256": entry["sha256"],
+        "repo_count": _repo_count(raw_text),
+    }
+
+
 @router.post("/ingest")
 async def ingest(
     cv: list[UploadFile] | None = None,
     linkedin_export: list[UploadFile] | None = None,
     github_username: str | None = Form(default=None),
     github_token: str | None = Form(default=None),
+    use_staged_github: bool = Form(default=False),
     free_text: str | None = Form(default=None),
     job_id: str | None = Form(default=None),
     profile_id: str | None = Form(default=None),
@@ -189,6 +354,12 @@ async def ingest(
     rewritten to the repos that reached the profile, with the as-fetched
     document kept beside it as `github.raw.json`.
 
+    Set `use_staged_github` to ingest the GitHub document already staged for
+    this `job_id` by `POST /github/load` (and possibly edited through
+    `PUT /github/{run_id}`) instead of fetching one. GitHub is then not called
+    at all: `github_username` and `github_token` are ignored, and a run with
+    nothing staged is a `400` rather than a silent build without GitHub.
+
     `github_token` overrides the server's `GITHUB_TOKEN` for this request only.
     A token belonging to `github_username` also unlocks their private repos and
     private org memberships; anyone else's only raises rate limits. It is a
@@ -216,13 +387,25 @@ async def ingest(
         doc, entry = _load_linkedin_export(email, run_id, upload)
         sources.append(doc)
         manifest_entries.append(entry)
-    if github_username:
+    if use_staged_github:
+        # Staged by POST /github/load and possibly edited since: what is on disk
+        # is what the person reviewed, so it is used verbatim and GitHub is not
+        # called again (`github_username` is a display value only here).
+        gh_path, gh_doc = _read_staged_github(email, run_id, missing_status=400)
+        gh_doc.stored_path = str(gh_path)
+        sources.append(gh_doc)
+        manifest_entries.append(
+            run_store.source_entry(
+                "github", gh_path, gh_path.read_bytes(), source_id=gh_doc.id
+            )
+        )
+    elif github_username:
         gh_doc = await anyio.to_thread.run_sync(
             partial(fetch_github_profile, github_username, token=github_token)
         )
         gh_bytes = gh_doc.model_dump_json(indent=2).encode("utf-8")
         gh_path = run_store.save_source_file(
-            email, run_id, "github", "github.json", gh_bytes
+            email, run_id, "github", _GITHUB_DOC_NAME, gh_bytes
         )
         gh_doc.stored_path = str(gh_path)
         sources.append(gh_doc)

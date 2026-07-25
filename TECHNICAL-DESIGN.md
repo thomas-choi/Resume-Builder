@@ -809,6 +809,50 @@ same `linkedin/` category (as `<original-name>.zip`, alongside the pasted
 `linkedin-summary.txt` the `free_text` field still produces) and parsed by
 `src/tools/linkedin_export.py`.
 
+### Staged GitHub review (Phase 9, 2026-07-25)
+
+The GitHub fetch is separable from the ingest run, and Phase 9 separates it so a
+person can read — and correct — the assembled document *before* an LLM sees it.
+`POST /github/load` performs exactly the fetch/archive half of `/ingest`;
+`PUT /github/{run_id}` rewrites the archived document's `raw_text`; `/ingest`
+with `use_staged_github` reads that file instead of calling GitHub.
+
+```mermaid
+flowchart LR
+    subgraph stage["staged (no LLM)"]
+        load["POST /github/load"] --> archive[("sources/{run_id}/github/github.json")]
+        archive --> review["review window (frontend)"]
+        review --> edit["PUT /github/{run_id}"] --> archive
+    end
+    archive --> ingest["POST /ingest?use_staged_github"]
+    ingest --> ingest_sources --> extract_source
+```
+
+Three decisions hold this together:
+
+- **The staged run *is* the ingest run.** `Load GitHub` mints the `ui-…` id that
+  `SourcesPanel` used to mint at submit time, and the build reuses it as
+  `job_id`/`run_id`. One directory therefore holds the reviewed document, the CV
+  uploads, `manifest.json` and `output.json` — no cross-run references, and the
+  SSE subscribe-before-POST pattern is untouched.
+- **Only `raw_text` is editable.** The `PUT` body carries that one field and the
+  route rewrites only it; `id`, `source_type` and `stored_path` stay
+  server-owned, so an edit cannot re-label a GitHub document as a CV or aim
+  extraction at another file. Path safety comes from the existing
+  `run_store.sources_dir` (`config.within`) check, and the path is built from the
+  caller's own root, so another account's run is a `404` (§14.8).
+- **The `.raw.json` sidecar is write-once.** It already existed for
+  extraction-time pruning (§3, Phase 5.c); with hand-editing in the picture,
+  rewriting it on every change would leave the "as-fetched" copy holding an
+  *edit* rather than GitHub's answer. `run_store._preserve_as_fetched` now writes
+  it only when absent, and both `save_edited_source_document` and
+  `prune_source_document` go through it — first writer wins, which is always the
+  provider's document.
+
+Ingesting a staged run does **not** call GitHub at all, so the reviewed text is
+provably what the extractor receives; a `use_staged_github` request with nothing
+staged is a `400` rather than a quiet build without GitHub.
+
 ### Tailoring graph (`src/agents/tailoring_graph.py`)
 
 ```mermaid

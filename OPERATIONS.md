@@ -1,4 +1,5 @@
-# Operations Guide
+
+git stat# Operations Guide
 
 ## Prerequisites
 
@@ -852,8 +853,8 @@ and its inputs/outputs are archived under `DATA_DIR`:
 | Path | Contents |
 |---|---|
 | `data/sources/{run_id}/cv/<original-name>` | Raw uploaded CV bytes, saved **before** parsing. A name already used in the run is suffixed (`CV.docx` → `CV-2.docx` → …) rather than overwritten, and the source id follows the stored name |
-| `data/sources/{run_id}/github/github.json` | Serialized GitHub `SourceDocument` — **the repos that reached the profile**, when any were dropped |
-| `data/sources/{run_id}/github/github.raw.json` | The GitHub document exactly as fetched, written **only** when repos were dropped. The audit trail of what GitHub really returned must survive the pruning |
+| `data/sources/{run_id}/github/github.json` | Serialized GitHub `SourceDocument` — **the repos that reached the profile**: written by `POST /github/load` or by the inline fetch, then rewritten by a user's edit (`PUT /github/{run_id}`) and/or by extraction-time pruning |
+| `data/sources/{run_id}/github/github.raw.json` | The GitHub document exactly as fetched, written **only** when `github.json` is rewritten — by an edit or by dropped repos — and then **never overwritten**, so the first copy (always the provider's own answer) is the audit trail |
 | `data/sources/{run_id}/linkedin/linkedin-summary.txt` | The `free_text` input (LinkedIn summary path) |
 | `data/sources/{run_id}/linkedin/<original-name>` | Uploaded LinkedIn data export (`.zip` / `.csv`), saved **before** parsing |
 | `data/sources/{run_id}/manifest.json` | Index of inputs (category, filename, size, sha256) linked to `profile_id`/`version` |
@@ -867,6 +868,12 @@ Each `POST /tailor` execution is likewise tagged with a `tailor_id`:
 | `data/documents/{tailor_id}/cover-letter.docx` / `.pdf` | The rendered cover letter, when one was requested |
 | `data/documents/{tailor_id}/tailor.json` | The run's tailored CV, validation result and cover letter — always written, even when nothing was rendered |
 
+- **Staged-but-unbuilt runs (Phase 9):** `POST /github/load` creates
+  `data/sources/{run_id}/` with a `github/` document and a `manifest.json` whose
+  `profile_id` is `null`, before any profile exists. A user who loads GitHub
+  twice, or never clicks *Build profile*, leaves such a directory behind; it is
+  an audit copy with no output, and safe to purge on the same schedule as the
+  rest of `data/sources/`. **No new env vars or dependencies in Phase 9.**
 - **Retention / privacy:** raw CVs are now **retained** on disk (previously they
   were parsed from a temp file and immediately deleted). Treat `data/sources/`
   as sensitive PII — it holds original résumés and pasted personal summaries.

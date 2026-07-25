@@ -28,6 +28,65 @@ route keeps its path in both modes.
 
 Liveness probe. Returns `{"status": "ok"}`.
 
+## POST /github/load
+
+Fetches a GitHub footprint and **stages** it for review — no profile is built.
+This is the first half of what `POST /ingest` used to do alone: the assembled
+document is archived at `<user root>/sources/{run_id}/github/github.json` and
+returned, so a person can read (and, via `PUT /github/{run_id}`, correct) it
+before any LLM sees it.
+
+**Request:** `multipart/form-data`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `github_username` | text | yes | GitHub profile to fetch. Blank → 400 |
+| `github_token` | text | no | Same per-request semantics as on `POST /ingest`: used for this call only, never archived, never written to `manifest.json`, never logged |
+| `job_id` | text | no | The run to stage under. Pass the id you will ingest with, so the document, the CV uploads, `manifest.json` and `output.json` all land in one run directory. Server generates one if omitted. An id that would escape the caller's root → 400 (before GitHub is called) |
+
+**Response 200:**
+
+```json
+{
+  "run_id": "ui-mrzzug8u-uvqwhz",
+  "source_id": "github:octocat",
+  "username": "octocat",
+  "raw_text": "GitHub profile: octocat\n\n## Owned repositories\n…",
+  "size_bytes": 48213,
+  "repo_count": 17
+}
+```
+
+`raw_text` is the assembled source document verbatim — the exact text a later
+`POST /ingest` with `use_staged_github` will extract from. `repo_count` counts
+its `### Repository:` sections. A manifest is written immediately with
+`profile_id: null`, so a staged run that is never ingested is still auditable.
+
+## PUT /github/{run_id}
+
+Saves a human's edit of a staged GitHub document.
+
+**Request:** `application/json` — `{"raw_text": "…"}`. Only `raw_text` is
+written: `id`, `source_type` and `stored_path` stay server-owned, so an edit can
+never re-label the document or point extraction at another file.
+
+Before the first edit the as-fetched document is copied to `github.raw.json`
+beside it, and that copy is then **never overwritten** — by a second edit or by
+the extraction-time pruning — so what GitHub actually returned stays auditable.
+The run's `manifest.json` entry is updated with the new `size_bytes`/`sha256`.
+
+**Response 200:**
+
+```json
+{"run_id": "…", "source_id": "github:octocat", "size_bytes": 31004,
+ "sha256": "…", "repo_count": 11}
+```
+
+**Errors:** 400 — empty/whitespace `raw_text`, a document over 1 MiB, or a
+`run_id` that would escape the caller's root. 404 — nothing staged for that run,
+**including a run belonging to another account** (never a 403, which would
+confirm the id is real).
+
 ## POST /ingest
 
 Runs the ingestion graph over the provided sources and stores the resulting
@@ -45,12 +104,13 @@ tagged with a `run_id` that archives the raw inputs under
 | `linkedin_export` | file(s) | no* | One or more official LinkedIn data exports — the `.zip` from Settings → "Get a copy of your data", or a single `.csv` from it (e.g. `Positions.csv`). Other extensions → 400; an archive with no recognizable section → 400 |
 | `github_username` | text | no* | GitHub profile to ingest — owned repos, org/collaborator repos, and contributions to external repos |
 | `github_token` | text | no | GitHub token **for this request only**, overriding the server's `GITHUB_TOKEN`. A token belonging to `github_username` also unlocks their private repos and private org memberships; a token for anyone else only raises rate limits and never reaches a viewer endpoint. Blank/omitted → the configured `GITHUB_TOKEN` is used. Never archived, never written to `manifest.json`, never logged |
+| `use_staged_github` | bool | no | Ingest the GitHub document already staged under this `job_id` by `POST /github/load` (and possibly edited via `PUT /github/{run_id}`) instead of fetching one. GitHub is then **not called at all**: `github_username`/`github_token` are ignored, and what the user reviewed is exactly what the extractor sees. Nothing staged for that run → 400 |
 | `free_text` | text | no* | Pasted bio/notes passthrough (also the LinkedIn-summary path) |
 | `job_id` | text | no | Client-generated id for SSE progress; subscribe to `GET /ingest/{job_id}/events` before POSTing. Server generates one if omitted. Doubles as the `run_id`. |
 | `profile_id` | text | no | Target profile for the result. **Existing id** → a new version is appended; **new id** → created at v1. Must be 1–64 chars of `[A-Za-z0-9_-]` (else 400). Omitted → the server mints a fresh id. Distinct from `run_id` (which is one execution). |
 
-*At least one of `cv`, `linkedin_export`, `github_username`, `free_text` is
-required (else 400). Unsupported CV or LinkedIn-export extensions → 400; an
+*At least one of `cv`, `linkedin_export`, `github_username`, `use_staged_github`,
+`free_text` is required (else 400). Unsupported CV or LinkedIn-export extensions → 400; an
 unreadable LinkedIn export (corrupt ZIP, or no recognized section) → 400. An
 invalid `profile_id` → 400. Graph failure → 500.
 
@@ -594,6 +654,16 @@ that arrives in Phase 4.
 > `GET /document/{tailor_id}`. All new request fields default to `false`, so a
 > Phase 1/2 caller's request behaves exactly as before — the only response
 > change it sees is the four added keys.
+
+> **Phase 9 (2026-07-25) — two new endpoints, one new request field.**
+> `POST /github/load` + `PUT /github/{run_id}` stage a GitHub document for
+> review, and `POST /ingest` accepts `use_staged_github` to consume it. Nothing
+> existing changed: an `/ingest` call that passes `github_username` alone still
+> fetches inline exactly as before, so a caller that ignores the new endpoints
+> sees no difference. The `github.raw.json` sidecar documented under Phase 5.c
+> pruning is now written **once** (first edit or first prune wins) rather than
+> on every rewrite — otherwise an edited-then-pruned run's "as-fetched" copy
+> would hold the edit instead of GitHub's answer.
 
 > **Phase 5.c (2026-07-22) — one new response field, one new SSE event.**
 > `POST /ingest` returns `source_errors` (always present, `[]` when nothing was

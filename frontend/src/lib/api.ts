@@ -2,6 +2,8 @@
 
 import type {
   CareerProfile,
+  GitHubSource,
+  GitHubSourceSaved,
   IngestResponse,
   ProfileListResponse,
   ProfileResponse,
@@ -169,12 +171,51 @@ export function signout(): Promise<void> {
   );
 }
 
+export interface LoadGitHubInput {
+  username: string;
+  /** Sent only when non-empty — a secret in transit, never persisted client-side. */
+  token: string;
+  /** The run the document is staged under, and the one `ingest` must then use. */
+  jobId: string;
+}
+
+/**
+ * Fetch a GitHub footprint and stage it for review — no profile is built.
+ *
+ * The returned `raw_text` is exactly what `/ingest` will extract from later
+ * (via `useStagedGithub`), so what the user reads here is what the LLM reads.
+ */
+export function loadGithub(input: LoadGitHubInput): Promise<GitHubSource> {
+  const form = new FormData();
+  form.append("github_username", input.username);
+  if (input.token.trim()) form.append("github_token", input.token.trim());
+  form.append("job_id", input.jobId);
+  return request<GitHubSource>("/github/load", { method: "POST", body: form });
+}
+
+/** Save an edited staged GitHub document; only `raw_text` is server-writable. */
+export function saveGithubSource(
+  runId: string,
+  rawText: string,
+): Promise<GitHubSourceSaved> {
+  return request<GitHubSourceSaved>(`/github/${encodeURIComponent(runId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw_text: rawText }),
+  });
+}
+
 export interface IngestInput {
   files: File[];
   linkedinExports: File[];
   githubUsername: string;
   /** Sent only when non-empty — a secret in transit, never persisted client-side. */
   githubToken: string;
+  /**
+   * Ingest the GitHub document already staged under `jobId` instead of fetching
+   * one. The username/token are then not sent: nothing is fetched.
+   */
+  useStagedGithub: boolean;
   freeText: string;
   profileId: string;
   jobId: string;
@@ -184,8 +225,12 @@ export function ingest(input: IngestInput): Promise<IngestResponse> {
   const form = new FormData();
   input.files.forEach((file) => form.append("cv", file));
   input.linkedinExports.forEach((file) => form.append("linkedin_export", file));
-  if (input.githubUsername) form.append("github_username", input.githubUsername);
-  if (input.githubToken.trim()) form.append("github_token", input.githubToken.trim());
+  if (input.useStagedGithub) {
+    form.append("use_staged_github", "true");
+  } else {
+    if (input.githubUsername) form.append("github_username", input.githubUsername);
+    if (input.githubToken.trim()) form.append("github_token", input.githubToken.trim());
+  }
   if (input.freeText.trim()) form.append("free_text", input.freeText);
   if (input.profileId) form.append("profile_id", input.profileId);
   form.append("job_id", input.jobId);

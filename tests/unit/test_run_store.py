@@ -102,3 +102,100 @@ def test_save_output_without_manifest_still_writes(data_dir, sample_profile):
     )
     assert path.exists()
     assert run_store.load_manifest(TEST_EMAIL, "orphan") is None
+
+
+def _staged_github(run_id: str = "run-1", raw_text: str = "as fetched"):
+    """Archive a GitHub SourceDocument the way the routes do, and return its path."""
+    document = {
+        "id": "github:alice",
+        "source_type": "github",
+        "raw_text": raw_text,
+        "structured_fields": None,
+        "stored_path": None,
+    }
+    return run_store.save_source_file(
+        TEST_EMAIL,
+        run_id,
+        "github",
+        "github.json",
+        json.dumps(document, indent=2).encode("utf-8"),
+    )
+
+
+def test_prune_source_document_keeps_the_as_fetched_copy(data_dir):
+    path = _staged_github()
+
+    raw_path = run_store.prune_source_document(path, "two repos left")
+
+    assert raw_path == path.with_suffix(".raw.json")
+    assert json.loads(path.read_text())["raw_text"] == "two repos left"
+    assert json.loads(raw_path.read_text())["raw_text"] == "as fetched"
+
+
+def test_as_fetched_copy_is_written_once(data_dir):
+    """A hand-edit then a prune must not leave "as-fetched" holding the edit."""
+    path = _staged_github()
+
+    run_store.save_edited_source_document(path, "edited by hand")
+    run_store.prune_source_document(path, "edited, minus a failed repo")
+
+    raw_path = path.with_suffix(".raw.json")
+    assert json.loads(raw_path.read_text())["raw_text"] == "as fetched"
+    assert json.loads(path.read_text())["raw_text"] == "edited, minus a failed repo"
+
+
+def test_save_edited_source_document_only_touches_raw_text(data_dir):
+    path = _staged_github()
+
+    run_store.save_edited_source_document(path, "edited")
+    run_store.save_edited_source_document(path, "edited again")
+
+    document = json.loads(path.read_text())
+    assert document["raw_text"] == "edited again"
+    assert document["id"] == "github:alice"
+    assert document["source_type"] == "github"
+    # The second edit did not become the "as-fetched" copy either.
+    assert json.loads(path.with_suffix(".raw.json").read_text())["raw_text"] == "as fetched"
+
+
+def test_update_source_entry_replaces_the_matching_entry(data_dir):
+    run_store.write_manifest(
+        TEST_EMAIL,
+        "run-1",
+        [
+            {"category": "cv", "filename": "resume.pdf", "source_id": "cv_pdf:resume.pdf"},
+            {"category": "github", "filename": "github.json", "source_id": "github:alice",
+             "sha256": "old"},
+        ],
+        profile_id="abc123",
+        version=2,
+    )
+
+    run_store.update_source_entry(
+        TEST_EMAIL,
+        "run-1",
+        "github:alice",
+        {"category": "github", "filename": "github.json", "source_id": "github:alice",
+         "sha256": "new"},
+    )
+
+    manifest = run_store.load_manifest(TEST_EMAIL, "run-1")
+    assert [e["source_id"] for e in manifest["sources"]] == [
+        "cv_pdf:resume.pdf",
+        "github:alice",
+    ]
+    assert manifest["sources"][1]["sha256"] == "new"
+    # The profile link survives the rewrite.
+    assert (manifest["profile_id"], manifest["version"]) == ("abc123", 2)
+
+
+def test_update_source_entry_appends_when_absent_and_ignores_a_missing_manifest(data_dir):
+    run_store.write_manifest(TEST_EMAIL, "run-1", [])
+    entry = {"category": "github", "source_id": "github:alice"}
+
+    run_store.update_source_entry(TEST_EMAIL, "run-1", "github:alice", entry)
+    assert run_store.load_manifest(TEST_EMAIL, "run-1")["sources"] == [entry]
+
+    # No manifest at all is a no-op, never an exception.
+    run_store.update_source_entry(TEST_EMAIL, "no-manifest", "github:alice", entry)
+    assert run_store.load_manifest(TEST_EMAIL, "no-manifest") is None

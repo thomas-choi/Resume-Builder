@@ -20,7 +20,11 @@ export function TutorialPage() {
             you: a CV (<code>.docx</code>/<code>.pdf</code>), a LinkedIn data
             export, a GitHub username, and any free-text notes. Click
             <em> Build profile</em> and it extracts a single structured career
-            profile from all of them.
+            profile from all of them. With a GitHub username you can first click
+            <em> Load GitHub</em>: it fetches your repositories and shows you the
+            exact text the profile will be built from, so you can delete a repo
+            that is not yours to claim (or is not worth mentioning) before
+            anything is extracted.
           </li>
           <li>
             <strong>Profile.</strong> Review what it found. Fix anything wrong

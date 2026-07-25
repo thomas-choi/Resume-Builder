@@ -3,8 +3,9 @@
 import { useMutation } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
-import { ingest, subscribeToIngest } from "../lib/api";
-import type { IngestResponse } from "../lib/types";
+import { ingest, loadGithub, subscribeToIngest } from "../lib/api";
+import type { GitHubSource, IngestResponse } from "../lib/types";
+import { GitHubSourceEditor } from "./GitHubSourceEditor";
 
 const NODE_LABELS: Record<string, string> = {
   ingest_sources: "Reading sources",
@@ -73,11 +74,31 @@ export function SourcesPanel({ onIngested }: Props) {
   const [profileId, setProfileId] = useState("");
   const [progress, setProgress] = useState<string[]>([]);
   const [liveWarnings, setLiveWarnings] = useState<string[]>([]);
+  // The GitHub document already fetched and archived server-side, if any. Its
+  // `run_id` becomes the ingest's job id, so one run directory holds the
+  // reviewed document, the uploads, the manifest and the output.
+  const [staged, setStaged] = useState<GitHubSource | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
   const unsubscribe = useRef<(() => void) | null>(null);
+
+  const loadMutation = useMutation<GitHubSource, Error>({
+    mutationFn: () =>
+      loadGithub({
+        username: githubUsername.trim(),
+        token: githubToken,
+        jobId: newJobId(),
+      }),
+    onSuccess: (source) => {
+      setStaged(source);
+      setEditorOpen(true);
+    },
+  });
 
   const mutation = useMutation<IngestResponse, Error>({
     mutationFn: () => {
-      const jobId = newJobId();
+      // A staged document is ingested under its own run id; anything else gets
+      // a fresh one.
+      const jobId = staged?.run_id ?? newJobId();
       setProgress([]);
       setLiveWarnings([]);
       // Subscribe before POSTing so the first node event is not missed.
@@ -94,6 +115,7 @@ export function SourcesPanel({ onIngested }: Props) {
         linkedinExports: linkedinFiles,
         githubUsername,
         githubToken,
+        useStagedGithub: staged !== null,
         freeText,
         profileId,
         jobId,
@@ -113,6 +135,10 @@ export function SourcesPanel({ onIngested }: Props) {
       setFreeText("");
       setGithubToken("");
       setProfileId("");
+      // The staged run is spent: keeping it would write the next build into a
+      // completed run directory.
+      setStaged(null);
+      setEditorOpen(false);
       onIngested(data.profile_id);
     },
   });
@@ -125,6 +151,7 @@ export function SourcesPanel({ onIngested }: Props) {
     cvFiles.length === 0 &&
     linkedinFiles.length === 0 &&
     !githubUsername.trim() &&
+    !staged &&
     !freeText.trim();
 
   return (
@@ -196,6 +223,64 @@ export function SourcesPanel({ onIngested }: Props) {
         used for this request and never stored.
       </p>
 
+      <div className="row">
+        <button
+          type="button"
+          disabled={!githubUsername.trim() || loadMutation.isPending}
+          onClick={() => loadMutation.mutate()}
+        >
+          {loadMutation.isPending ? "Loading…" : "Load GitHub"}
+        </button>
+        <span className="muted">
+          Optional: fetch the GitHub data now and review it before building.
+        </span>
+      </div>
+      {loadMutation.isError && (
+        <p role="alert">Could not load GitHub data: {loadMutation.error.message}</p>
+      )}
+
+      {staged && !editorOpen && (
+        <div className="row" data-testid="staged-github">
+          <span className="ok">
+            GitHub data loaded for <strong>{staged.username}</strong> —{" "}
+            {staged.repo_count}{" "}
+            {staged.repo_count === 1 ? "repository" : "repositories"}
+          </span>
+          <button type="button" onClick={() => setEditorOpen(true)}>
+            View / edit
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              // Client-side only: the archived copy stays for provenance, but
+              // this build will fetch GitHub afresh (or skip it entirely).
+              setStaged(null);
+            }}
+          >
+            Remove
+          </button>
+        </div>
+      )}
+
+      {staged && editorOpen && (
+        <GitHubSourceEditor
+          runId={staged.run_id}
+          username={staged.username}
+          rawText={staged.raw_text}
+          repoCount={staged.repo_count}
+          onSaved={(savedInfo, rawText) => {
+            setStaged({
+              ...staged,
+              raw_text: rawText,
+              size_bytes: savedInfo.size_bytes,
+              repo_count: savedInfo.repo_count,
+            });
+            setEditorOpen(false);
+          }}
+          onDiscard={() => setEditorOpen(false)}
+        />
+      )}
+
       <label htmlFor="free-text">Anything else (pasted notes, a summary)</label>
       <textarea
         id="free-text"
@@ -216,11 +301,17 @@ export function SourcesPanel({ onIngested }: Props) {
 
       <button
         type="button"
-        disabled={nothingToSend || mutation.isPending}
+        disabled={nothingToSend || mutation.isPending || editorOpen}
         onClick={() => mutation.mutate()}
       >
         {mutation.isPending ? "Ingesting…" : "Build profile"}
       </button>
+      {editorOpen && (
+        <p className="muted">
+          Save or discard the GitHub data first — the profile is built from what
+          is stored, not from what is on screen.
+        </p>
+      )}
 
       {progress.length > 0 && (
         <ol className="progress" aria-label="Ingestion progress">

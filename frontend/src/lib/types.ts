@@ -127,6 +127,30 @@ export interface IngestResponse {
   profile: CareerProfile;
 }
 
+/**
+ * A GitHub document staged by `POST /github/load`, before any LLM sees it.
+ *
+ * `run_id` is the run the subsequent ingest must use, so the document, the CV
+ * uploads, the manifest and the output copy all land in one run directory.
+ */
+export interface GitHubSource {
+  run_id: string;
+  source_id: string;
+  username: string;
+  raw_text: string;
+  size_bytes: number;
+  repo_count: number;
+}
+
+/** What `PUT /github/{run_id}` reports back about the saved edit. */
+export interface GitHubSourceSaved {
+  run_id: string;
+  source_id: string;
+  size_bytes: number;
+  sha256: string;
+  repo_count: number;
+}
+
 export interface ProfileResponse {
   profile_id: string;
   version: number;

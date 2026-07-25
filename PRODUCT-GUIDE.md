@@ -33,6 +33,18 @@ second pick used to silently replace the first.) Two files that happen to share
 a name are both kept and stay separately traceable — the second is stored as
 `CV-2.docx` — so neither quietly disappears.
 
+**Reviewing the GitHub data before it counts (Phase 9).** With a username typed
+in, **Load GitHub** fetches your repositories and opens the assembled document
+in a review window. That text is exactly what the profile is built from, so you
+can delete a repository that is stale, was never really yours to claim, or is
+simply not worth mentioning — and what you delete is never extracted, rather
+than extracted and then corrected. **Save changes** stores your version;
+**Discard** throws the edit away. Either way the window closes and you continue
+with **Build profile**, which uses the stored document without contacting GitHub
+again. The original, as-fetched document is always kept alongside it, so nothing
+you remove is truly lost. Skipping the button entirely still works: **Build
+profile** with a username fetches GitHub as it always did.
+
 The system extracts structured data from each source, merges duplicates
 (e.g. the same job in your CV and on GitHub), and produces a profile with:
 

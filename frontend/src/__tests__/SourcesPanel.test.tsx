@@ -286,4 +286,180 @@ describe("SourcesPanel", () => {
     await user.click(screen.getByRole("button", { name: "Build profile" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("unsupported CV file type");
   });
+
+  // --- Phase 9: load, review and edit the GitHub source before building -----
+
+  const githubSource = {
+    run_id: "ui-gh-1",
+    source_id: "github:octocat",
+    username: "octocat",
+    raw_text: "GitHub profile: octocat\n\n### Repository: octocat/one",
+    size_bytes: 44,
+    repo_count: 1,
+  };
+
+  it("cannot load GitHub without a username", async () => {
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+    expect(screen.getByRole("button", { name: "Load GitHub" })).toBeDisabled();
+  });
+
+  it("opens the review window on the loaded document", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.type(screen.getByLabelText("GitHub token (optional)"), "ghp-secret");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+
+    expect(await screen.findByRole("dialog", { name: "GitHub data" })).toBeInTheDocument();
+    expect(screen.getByLabelText("GitHub data (editable)")).toHaveValue(
+      githubSource.raw_text,
+    );
+    expect(vi.mocked(api.loadGithub).mock.calls[0][0]).toMatchObject({
+      username: "octocat",
+      token: "ghp-secret",
+    });
+  });
+
+  it("surfaces a failed load and stages nothing", async () => {
+    vi.spyOn(api, "loadGithub").mockRejectedValue(new Error("GitHub said 404"));
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("GitHub said 404");
+    expect(screen.queryByRole("dialog", { name: "GitHub data" })).toBeNull();
+    expect(screen.queryByTestId("staged-github")).toBeNull();
+  });
+
+  it("saves an edit, closes the window and keeps the edited text", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    vi.spyOn(api, "saveGithubSource").mockResolvedValue({
+      run_id: "ui-gh-1",
+      source_id: "github:octocat",
+      size_bytes: 7,
+      sha256: "abc",
+      repo_count: 0,
+    });
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    const box = await screen.findByLabelText("GitHub data (editable)");
+    await user.clear(box);
+    await user.type(box, "trimmed");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(api.saveGithubSource).toHaveBeenCalledWith("ui-gh-1", "trimmed"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "GitHub data" })).toBeNull(),
+    );
+    // Re-opening shows what was saved, not the as-fetched document.
+    await user.click(screen.getByRole("button", { name: "View / edit" }));
+    expect(await screen.findByLabelText("GitHub data (editable)")).toHaveValue("trimmed");
+  });
+
+  it("keeps the window open when the save fails", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    vi.spyOn(api, "saveGithubSource").mockRejectedValue(new Error("disk is full"));
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    const box = await screen.findByLabelText("GitHub data (editable)");
+    await user.type(box, " edited");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("disk is full");
+    // The edit is still there to retry with — losing it would be the real cost.
+    expect(screen.getByLabelText("GitHub data (editable)")).toHaveValue(
+      `${githubSource.raw_text} edited`,
+    );
+  });
+
+  it("discards an edit without calling the API", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    vi.spyOn(api, "saveGithubSource").mockResolvedValue({
+      run_id: "ui-gh-1",
+      source_id: "github:octocat",
+      size_bytes: 1,
+      sha256: "abc",
+      repo_count: 0,
+    });
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    const box = await screen.findByLabelText("GitHub data (editable)");
+    await user.type(box, " throwaway");
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+
+    expect(screen.queryByRole("dialog", { name: "GitHub data" })).toBeNull();
+    expect(api.saveGithubSource).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "View / edit" }));
+    expect(await screen.findByLabelText("GitHub data (editable)")).toHaveValue(
+      githubSource.raw_text,
+    );
+  });
+
+  it("will not build while the review window is open", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    await screen.findByRole("dialog", { name: "GitHub data" });
+    expect(screen.getByRole("button", { name: "Build profile" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.getByRole("button", { name: "Build profile" })).toBeEnabled();
+  });
+
+  it("ingests the staged run instead of refetching GitHub", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    vi.spyOn(api, "ingest").mockResolvedValue(ingestResponse);
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.type(screen.getByLabelText("GitHub token (optional)"), "ghp-secret");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+    await user.click(screen.getByRole("button", { name: "Build profile" }));
+
+    await waitFor(() => expect(api.ingest).toHaveBeenCalled());
+    const input = vi.mocked(api.ingest).mock.calls[0][0];
+    expect(input.useStagedGithub).toBe(true);
+    expect(input.jobId).toBe("ui-gh-1");
+    // Spent once the profile is built: the next build must not write into it.
+    expect(await screen.findByText(/ready/)).toBeInTheDocument();
+    expect(screen.queryByTestId("staged-github")).toBeNull();
+  });
+
+  it("removing the staged data falls back to fetching at build time", async () => {
+    vi.spyOn(api, "loadGithub").mockResolvedValue(githubSource);
+    vi.spyOn(api, "ingest").mockResolvedValue(ingestResponse);
+    const user = userEvent.setup();
+    renderWithClient(<SourcesPanel onIngested={() => {}} />);
+
+    await user.type(screen.getByLabelText("GitHub username"), "octocat");
+    await user.click(screen.getByRole("button", { name: "Load GitHub" }));
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Build profile" }));
+
+    await waitFor(() => expect(api.ingest).toHaveBeenCalled());
+    const input = vi.mocked(api.ingest).mock.calls[0][0];
+    expect(input.useStagedGithub).toBe(false);
+    expect(input.githubUsername).toBe("octocat");
+  });
 });

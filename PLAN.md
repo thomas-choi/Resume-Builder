@@ -1694,6 +1694,220 @@ so no test asserts pixel sizes; verified by `npm run build` and visually.
 
 ---
 
+## Phase 9 — Load, review and edit the GitHub source before "Build profile" — **implemented 2026-07-25**
+
+### Goal
+
+Today a GitHub username is fetched *inside* `POST /ingest`: the assembled
+document goes straight into the extraction LLM, and the user first sees what
+GitHub actually returned only afterwards — as projects in the profile, or as
+skipped repos in the warning list. Phase 9 splits the fetch out of the ingest
+run so the user can look at the document, correct it, and only then build:
+
+1. **Load GitHub** — a new button beside the GitHub fields fetches the data and
+   archives it, without running the graph.
+2. The archived `github.json` is returned to the browser.
+3. It opens in a **view/edit window** (a textarea over the document's
+   `raw_text`).
+4. **Discard** drops the unsaved edits, **Save** persists them to the archived
+   `github.json`; either way the window closes.
+5. **Build profile** then ingests the *staged* document — it never refetches, so
+   the edits are exactly what the extractor sees.
+
+### Why edit the raw document rather than the profile afterwards
+
+The profile editor (Phase 4/6) can already fix a wrong bullet, but by then the
+LLM has read the noise: an archived repo, a fork someone else wrote, a README
+that describes a template, a private repo the user does not want considered. The
+cheapest place to remove those is before extraction, and the assembled document
+is already the artifact the run archives (`sources/{run_id}/github/github.json`),
+so editing it needs no new storage concept — only a staged run.
+
+### Decisions
+
+- **The staged run id is the ingest run id.** `Load GitHub` mints the `ui-…` id
+  that `SourcesPanel` currently mints at submit time, and `Build profile` reuses
+  it as both `job_id` and `run_id`. One run directory therefore holds the GitHub
+  document, the CVs uploaded afterwards, one `manifest.json` and `output.json` —
+  no cross-run references, and the SSE subscribe-before-POST pattern is unchanged.
+  Re-clicking `Load GitHub` mints a fresh id and orphans the previous directory
+  (harmless: it is an audit copy with a manifest and no linked profile).
+- **Only `raw_text` is editable.** `PUT` takes `{raw_text}` and rewrites that one
+  field of the stored `SourceDocument`; `id`, `source_type` and `stored_path`
+  stay server-owned, so an edit can never re-label a GitHub document as a CV or
+  point extraction at another file.
+- **The as-fetched copy is kept, write-once.** The first edit copies the fetched
+  document to `github.raw.json` before overwriting `github.json` — the same
+  sidecar `run_store.prune_source_document` already uses for extraction pruning.
+  That sidecar becomes **write-once**: today it is rewritten unconditionally, so
+  an edited-then-pruned run would leave the "as-fetched" file holding the
+  *edited* text and lose the provider's real answer. Whoever wrote it first
+  (edit or prune) wrote the as-fetched copy; later writers must not clobber it.
+- **Staged ⇒ no refetch.** With `use_staged_github` set, `github_username` is a
+  display value only: `/ingest` reads the archived file and never calls the
+  GitHub API, so the token is not needed and is not sent.
+- **Discard means "drop my unsaved edits"**, not "unload GitHub". Unloading is a
+  separate *Remove* control on the staged summary line, and it clears client
+  state only — the archived copy stays for provenance.
+
+### 9.a — Backend: stage, edit and consume the GitHub source — **implemented 2026-07-25**
+
+**`POST /github/load`** (`src/api/routes.py`, business router, so
+`Depends(current_user)` already applies). Form fields `github_username`
+(required), `github_token` (optional, same per-request semantics and same
+never-persisted/never-logged rule as `/ingest`), `job_id` (optional; the client
+supplies the `ui-…` id it will ingest under).
+
+Body: `fetch_github_profile` on a worker thread (`anyio.to_thread.run_sync`, as
+`/ingest` does) → `run_store.save_source_file(email, run_id, "github",
+"github.json", …)` → `run_store.write_manifest` with that single entry
+(`profile_id`/`version` still `null`). Returns:
+
+```json
+{"run_id": "...", "source_id": "github:octocat", "username": "octocat",
+ "raw_text": "...", "size_bytes": 12345, "repo_count": 17}
+```
+
+`repo_count` is `len(split_repo_sections(raw_text)[1])` — the existing splitter
+in `src/tools/github_client.py`, reused rather than a new regex.
+
+**`PUT /github/{run_id}`** — JSON `{"raw_text": "..."}`.
+- `run_id` is validated by `run_store.sources_dir` (its `config.within` check),
+  whose `ValueError` becomes a `400`; a traversal id therefore never resolves.
+- Missing `sources/{run_id}/github/github.json` → `404`. Because the path is
+  built from the caller's own root, another account's run is a `404` here too —
+  the same "does not exist for you" answer as `/profile/{id}` (§14.8).
+- Empty/whitespace `raw_text` → `400` ("an empty GitHub document has nothing to
+  extract" — the ingest graph would reject it later anyway, at much greater
+  cost). A size ceiling (1 MiB) rejects a pathological paste with `400`.
+- Writes via a new `run_store.save_edited_source_document(path, raw_text)`,
+  which preserves `<stem>.raw.json` **only when it does not already exist**, then
+  rewrites `raw_text` in the JSON. `prune_source_document` is changed to share
+  that write-once sidecar rule (see Decisions).
+- Refreshes the manifest entry's `size_bytes`/`sha256` in place via a new
+  `run_store.update_source_entry(email, run_id, source_id, entry)` (a manifest
+  whose checksum no longer matches the file it describes is worse than none).
+- Returns `{"run_id": ..., "size_bytes": ..., "sha256": ..., "repo_count": ...}`.
+
+**`POST /ingest`** gains `use_staged_github: bool = Form(False)`. When set, the
+existing `if github_username:` branch is replaced (for that request) by a read of
+`sources/{run_id}/github/github.json`: the JSON is parsed back into a
+`SourceDocument`, its `stored_path` is set to that path (so the pruning pass in
+`store_profile` keeps working), and it joins `sources` + `manifest_entries`
+exactly as a freshly fetched document does. A missing staged file → `400`
+("no staged GitHub data for run …" — silently ingesting *without* GitHub after
+the user curated it is the failure mode worth being loud about). The `job_id`
+the client sends is the staged run id, so no second run directory appears.
+
+**Files:** `src/api/routes.py`, `src/utils/run_store.py`; no schema change
+(`SourceDocument` already carries `stored_path`), no new env var.
+
+### 9.b — Frontend: the "Load GitHub" button and the edit window — **implemented 2026-07-25**
+
+- **`frontend/src/lib/api.ts`** — `loadGithub({username, token, jobId})` (POST,
+  `FormData`, token sent only when non-blank) and `saveGithubSource(runId,
+  rawText)` (PUT, JSON). `IngestInput` gains `useStagedGithub: boolean`, sent as
+  the `use_staged_github` form field; the GitHub token is omitted when staged.
+- **`frontend/src/lib/types.ts`** — `GitHubSource` (`run_id`, `source_id`,
+  `username`, `raw_text`, `size_bytes`, `repo_count`) and the PUT response.
+- **`frontend/src/panels/GitHubSourceEditor.tsx`** (new) — the window: a
+  `<section role="dialog" aria-label="GitHub data">` holding a monospace
+  `<textarea>` (label "GitHub data (editable)"), a "N repositories · X KB" line,
+  and **Save changes** / **Discard** buttons. Save runs the PUT mutation and
+  closes on success; a failed save **keeps the window open** with a `role="alert"`
+  message, because closing it would destroy the user's edit. Discard resets the
+  draft to the last saved text and closes without a request.
+- **`frontend/src/panels/SourcesPanel.tsx`** —
+  - a **Load GitHub** button under the token field, disabled while the username
+    is blank or a load is in flight ("Loading…"); a failed load shows
+    `role="alert"` and stages nothing.
+  - staged state `{runId, username, rawText, repoCount, sizeBytes}` plus an
+    `editorOpen` flag. When staged and closed, a summary line renders
+    "GitHub data loaded for **octocat** — 17 repositories" with **View / edit**
+    and **Remove** (client-state only).
+  - `nothingToSend` is satisfied by staged GitHub as well as by a typed username.
+  - **Build profile** is disabled while the editor is open, with the hint "Save
+    or discard the GitHub data first" — the linear order the user asked for
+    (load → review → close → build), and it removes the ambiguity of ingesting
+    text that is on screen but not yet saved.
+  - `mutation.mutationFn` uses `staged.runId` as the `jobId` and sets
+    `useStagedGithub` when staged; otherwise today's behaviour is unchanged, so
+    a user who ignores the new button keeps the one-click flow.
+  - `onSuccess` clears the staged GitHub state along with the files, so the next
+    build mints a fresh run id rather than writing into the completed run.
+- **`frontend/src/styles.css`** — `.dialog` / `.code-edit` (monospace, ~18 rows,
+  `resize: vertical`) styling only.
+- **`frontend/src/panels/TutorialPage.tsx`** — the step-1 paragraph ("Click
+  *Build profile* …") gains the optional Load-GitHub-then-review step; the token
+  section stays as is.
+
+### Sequencing
+
+9.a first (endpoints + `run_store` helpers + their unit tests), then 9.b against
+the real endpoints. The two are independently mergeable: until 9.b ships, the
+staging endpoints are simply unused and `/ingest` behaves exactly as today.
+
+### Tests
+
+**Backend** — new `tests/unit/test_github_staging.py` (`fetch_github_profile`
+monkeypatched in `src.api.routes`, no network):
+- `POST /github/load` archives `sources/{run_id}/github/github.json`, writes a
+  manifest with one entry, and returns `raw_text` + a `repo_count` matching the
+  `### Repository:` sections.
+- `PUT` rewrites `raw_text`, creates `github.raw.json` with the as-fetched text,
+  and a **second** `PUT` leaves that sidecar untouched (write-once).
+- `PUT` updates the manifest entry's `sha256`/`size_bytes`.
+- `PUT` rejects empty text (`400`), an over-size body (`400`), a traversal
+  `run_id` (`400`), an unknown run (`404`), and another account's run (`404`).
+- `/ingest` with `use_staged_github=true` extracts the **edited** text and never
+  calls `fetch_github_profile` (asserted via a monkeypatched spy that fails the
+  test if called); with no staged file it returns `400`.
+- `tests/unit/test_run_store.py` — `prune_source_document` no longer overwrites
+  an existing `.raw.json` (the write-once change), and the existing
+  first-prune-creates-it assertion still holds.
+- `tests/unit/test_isolation.py` — one case: account B cannot `PUT` account A's
+  staged run.
+
+**Frontend** — `frontend/src/__tests__/SourcesPanel.test.tsx` (extended):
+- "Load GitHub" with a username opens the editor showing the returned text; with
+  a blank username the button is disabled.
+- editing + **Save changes** calls `saveGithubSource` with the edited text and
+  closes the window; a failed save keeps it open and shows the error.
+- **Discard** closes without calling the API and keeps the last saved text.
+- **Build profile** is disabled while the editor is open, and once closed calls
+  `ingest` with `jobId` = the staged run id and `useStagedGithub: true`, with no
+  GitHub token.
+- a run with no staged GitHub still posts `useStagedGithub: false` and the typed
+  username (no regression to the existing flow).
+
+### Docs to update (mandatory per CLAUDE.md)
+
+- `API-REFERENCE.md` — `POST /github/load`, `PUT /github/{run_id}`, and the new
+  `use_staged_github` field on `POST /ingest` (with the "staged ⇒ no refetch,
+  no token" note).
+- `TECHNICAL-DESIGN.md` — §13 implementation note for Phase 9 and an updated
+  ingestion data-flow diagram showing the staged GitHub document entering
+  `ingest_sources` from the run archive; the write-once `.raw.json` rule.
+- `PRODUCT-GUIDE.md` — the sources flow gains the load → review → save → build
+  step, and the "what the extractor sees" guarantee.
+- `OPERATIONS.md` — one-line note: no new env vars or dependencies in Phase 9.
+- `HISTORY.md` — one entry per merged step (9.a, 9.b), newest first.
+
+### Verification (end of Phase 9)
+
+Browser flow against a real account: type a GitHub username → **Load GitHub** →
+the window shows the assembled document → delete one `### Repository:` section →
+**Save changes** → the window closes and the summary line shows the new size →
+**Build profile** → the resulting profile contains no project from the deleted
+repo, `data/users/{uid}/sources/{run_id}/github/github.json` holds the edited
+text, `github.raw.json` still holds the full as-fetched document, and
+`manifest.json` + `output.json` for that same `run_id` describe the run. Repeat
+with **Discard** and confirm the previously saved text survives and no `PUT` is
+issued (network tab). Confirm the token appears in no log line and in no file
+under `data/`.
+
+---
+
 ## Docs sync (every phase, mandatory per CLAUDE.md)
 
 - `TECHNICAL-DESIGN.md` — "Implementation notes" section per phase (two-graph split, JSON storage, interrupt design in Phase 4) + Mermaid diagrams of implemented graphs.

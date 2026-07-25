@@ -110,6 +110,43 @@ button[aria-pressed="true"] {
   font-size: 0.75rem;
 }
 
+/* A button plus its explanatory text, on one line (Sources panel). */
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* The staged-GitHub review window (Phase 9). Inline rather than an overlay:
+   the surrounding sources stay readable while the document is checked. */
+.dialog {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.dialog h3 {
+  font-size: 1.05rem;
+  margin: 0;
+}
+
+.dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.code-edit {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  white-space: pre;
+  resize: vertical;
+}
+
 .conflicts,
 .entries,
 .flags,
