@@ -10,11 +10,13 @@ from src.utils import auth_store, document_store, profile_store, run_store
 from tests.conftest import TEST_EMAIL
 
 
-def test_user_root_is_data_dir_users_sha256(data_dir):
+def test_user_root_is_data_dir_users_path_safe_email(data_dir):
     root = config.user_root(TEST_EMAIL)
     assert root == data_dir / "users" / auth_store.uid(TEST_EMAIL)
-    # The handle is a 64-char hex sha256 — structurally incapable of a separator.
-    assert re.fullmatch(r"[0-9a-f]{64}", root.name)
+    # The handle is the email made path-safe ("@" -> "_at_"), legible yet
+    # structurally incapable of carrying a separator.
+    assert root.name == "tester_at_example.com"
+    assert re.fullmatch(r"[a-z0-9._+=-]+", root.name)
 
 
 def test_normalization_folds_case_to_one_root(data_dir):

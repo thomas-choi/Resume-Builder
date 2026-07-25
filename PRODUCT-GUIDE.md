@@ -328,9 +328,10 @@ address *is* your identity — there is no separate username to choose.
 **Your workspace is now private to you.** Every profile you build, every run you
 ingest and every document you tailor lives under your own account; nobody else
 signed into the same server can read, edit or download them, and an id from
-someone else's account simply looks "not found" to you. The path your files live
-at is derived from a one-way hash of your email, so your address never appears in
-a filename or a log.
+someone else's account simply looks "not found" to you. The folder your files
+live in is named after your email (with `@` written as `_at_`, e.g.
+`you_at_example.com`), so an operator can tell whose data is whose — but that
+folder is never reachable from the web: no page or download ever exposes it.
 
 **Single-user / offline deployments** can turn authentication off
 (`AUTH_ENABLED=false`), which skips login entirely and puts everyone on one

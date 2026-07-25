@@ -3,15 +3,16 @@
 Pure filesystem layer — **no FastAPI imports**. Everything lives under
 ``config.DATA_DIR / "auth"``:
 
-- ``users/{uid}.json``       — the account record; ``uid = sha256(normalize(email))``.
+- ``users/{uid}.json``       — the account record; ``uid`` is the normalized email
+  made path-safe (``@`` → ``_at_``), so the filename is legible.
 - ``challenges/{lookup}.json`` — a code/link proof; the filename **is** the lookup
   key. Neither the raw code nor the raw token is ever stored (§14.4).
 - ``sessions/{sha256(cookie)}.json`` — a server-side session.
 
-The normalized email is the user-id (R4); ``uid`` is only the on-disk handle, so
-the address never appears in a directory name. Every write is atomic (tempfile in
-the same dir + ``os.replace``); every read tolerates a missing file as
-"not found" (§14.3).
+The normalized email is the user-id (R4); ``uid`` is that email made path-safe,
+so the address is legible in directory names (a deliberate reversal of the earlier
+hashed handle — see :func:`uid`). Every write is atomic (tempfile in the same dir
++ ``os.replace``); every read tolerates a missing file as "not found" (§14.3).
 
 Two challenge lookups:
 
@@ -28,6 +29,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -56,9 +58,27 @@ def normalize(email: str) -> str:
     return email.strip().lower()
 
 
+# Any character outside this filesystem-safe allowlist becomes ``_`` in the
+# handle. EmailStr never permits a path separator, but this is belt-and-braces:
+# a handle is spliced straight into a directory name, so it must never carry
+# ``/``, ``..``, control chars, or shell/URL-hostile punctuation.
+_HANDLE_UNSAFE = re.compile(r"[^a-z0-9._+=-]")
+
+
 def uid(email: str) -> str:
-    """The on-disk handle for an account — ``sha256(normalize(email))``, 64 hex."""
-    return hashlib.sha256(normalize(email).encode("utf-8")).hexdigest()
+    """The on-disk handle for an account — the normalized email made path-safe.
+
+    ``@`` is written as ``_at_`` (readable, and never produced by a valid local
+    part on its own) and any remaining character outside ``[a-z0-9._+=-]`` is
+    replaced by ``_``. So ``twmchoi2010@gmail.com`` → ``twmchoi2010_at_gmail.com``.
+
+    This keeps the user-id (the email) legible in ``data/users/{uid}/`` and the
+    auth store filenames, at the cost of the address now appearing on disk and in
+    logs — a deliberate reversal of the earlier hashed-handle privacy choice
+    (design §14.3). Case is folded by :func:`normalize`, so two spellings of one
+    address still resolve to one handle.
+    """
+    return _HANDLE_UNSAFE.sub("_", normalize(email).replace("@", "_at_"))
 
 
 # --- roots ------------------------------------------------------------------

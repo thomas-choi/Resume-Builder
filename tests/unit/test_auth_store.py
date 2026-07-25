@@ -22,7 +22,8 @@ def _reset_rate(data_dir):
 def test_normalize_and_uid_are_case_insensitive(data_dir):
     assert auth_store.normalize("  Alice@Example.COM ") == "alice@example.com"
     assert auth_store.uid("Alice@example.com") == auth_store.uid("alice@example.com")
-    assert len(auth_store.uid("a@b.com")) == 64
+    # The handle is the path-safe email, not a hash: "@" -> "_at_", case folded.
+    assert auth_store.uid("a@b.com") == "a_at_b.com"
 
 
 # --- users ------------------------------------------------------------------

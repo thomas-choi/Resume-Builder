@@ -183,23 +183,25 @@ AUTH_ENABLED: bool = _flag("AUTH_ENABLED", "true")
 # mail is ever deliverable to it, which is exactly right for an offline account.
 SINGLE_USER_EMAIL: str = os.getenv("SINGLE_USER_EMAIL", "local@example.com")
 
-# ^[0-9a-f]{64}^ — a sha256 hex handle. Asserted in user_root as belt-and-braces
-# (the hash always matches), so a malformed id can never name a directory.
-_UID_RE = re.compile(r"^[0-9a-f]{64}$")
+# The path-safe handle allowlist — see :func:`src.utils.auth_store.uid`, which
+# only ever emits these characters. Asserted in user_root as belt-and-braces, so
+# a handle carrying a separator can never name a directory.
+_UID_RE = re.compile(r"^[a-z0-9._+=-]+$")
 
 
 def user_root(email: str) -> Path:
     """The per-account storage root ``DATA_DIR/users/{uid}`` (§14.8).
 
-    The single place ``DATA_DIR/"users"/uid`` is spelled. ``uid =
-    sha256(normalize(email))`` is computed by :mod:`src.utils.auth_store` (never
+    The single place ``DATA_DIR/"users"/uid`` is spelled. ``uid`` (the normalized
+    email made path-safe) is computed by :mod:`src.utils.auth_store` (never
     re-implemented here) so the on-disk handle and the auth store's account
-    filenames stay in lock-step. The email is the user-id; ``uid`` is only the
-    physical handle, so the address never appears in a path (R3, §14.3).
+    filenames stay in lock-step. The email is the user-id, so it appears legibly
+    in the path (§14.3).
 
     Raises:
-        ValueError: If the computed ``uid`` is not 64 hex chars — impossible for
-            a real hash, asserted anyway as defense in depth.
+        ValueError: If the computed ``uid`` contains anything outside the
+            path-safe allowlist — impossible for a real handle, asserted anyway
+            as defense in depth against a separator ever reaching a directory name.
     """
     from src.utils import auth_store  # local import: auth_store imports config
 

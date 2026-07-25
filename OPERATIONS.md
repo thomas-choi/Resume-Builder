@@ -95,7 +95,7 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 > **Enforcement is on (Phase 7.d).** With `AUTH_ENABLED=true` every business
 > route (`/ingest`, `/profile/*`, `/tailor*`, `/document/*`) requires a valid
 > session cookie and returns `401` without one; each account's runs live under
-> `data/users/{sha256(email)}/`, and an id belonging to another account is a
+> `data/users/{path-safe email}/` (e.g. `you_at_example.com`), and an id belonging to another account is a
 > `404`. Only `/healthz` and `/auth/*` are open. Set `AUTH_ENABLED=false` for a
 > single-user or CI deployment: no login is needed and everything is rooted at
 > `data/users/{sha256(SINGLE_USER_EMAIL)}/` — the **same** storage path as a real
@@ -120,8 +120,8 @@ documents}/`. Move that tree under a per-account root **once**, naming the owner
 
 ```bash
 python scripts/migrate_to_users.py --email you@example.com
-# email you@example.com -> uid 5f2c…(64 hex)
-# root: data/users/5f2c…
+# email you@example.com -> uid you_at_example.com (path-safe email)
+# root: data/users/you_at_example.com
 # moved: profiles, sources, output, documents
 ```
 
@@ -134,6 +134,39 @@ to run if a target directory already exists** (a half-migrated or real per-user
 tree), printing the `email → uid` mapping either way. Run it with the API
 stopped. Afterwards, sign in as that email (via the `file`-backend outbox in dev,
 or real SMTP) to reach the migrated data.
+
+### Renaming legacy hashed folders (sha256 → path-safe email)
+
+Installs created between Phase 7 and 2026-07-24 named each account folder
+`sha256(email)` (a 64-char hex string). The handle is now the **path-safe email**
+(`@` → `_at_`), so those folders must be renamed once. Each account's email is
+recoverable from its record file, so the rename is fully automatic — run with the
+API **stopped**:
+
+```bash
+python - <<'PY'
+import json, re
+from pathlib import Path
+from src.utils import auth_store
+
+data, HEX = Path("data"), re.compile(r"^[0-9a-f]{64}$")
+for rec in (data / "auth" / "users").glob("*.json"):
+    if not HEX.match(rec.stem):
+        continue  # already renamed
+    new = auth_store.uid(json.loads(rec.read_text())["email"])
+    rec.rename(rec.with_name(f"{new}.json"))
+    old_root = data / "users" / rec.stem
+    if old_root.is_dir():
+        old_root.rename(data / "users" / new)
+    for idx in (data / "auth" / "challenges").glob(f"idx-{rec.stem}.json"):
+        idx.unlink()  # stale, transient
+    print(f"renamed {rec.stem[:12]}… -> {new}")
+PY
+```
+
+Idempotent (folders already renamed no longer match the hex pattern and are
+skipped). Sessions are keyed by `sha256(cookie)`, not the handle, so live logins
+survive the rename.
 
 **Reading a verification code/link with no mail server.** With the default
 `EMAIL_BACKEND=file`, every auth mail is written as a complete `.eml` under

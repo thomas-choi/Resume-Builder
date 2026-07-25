@@ -1257,9 +1257,9 @@ a `node:20-slim` stage builds the review UI, and the python:3.11-slim runtime
 > first write, which is equivalent and needs no verify-time change.
 >
 > **As-implemented notes worth recording:** code-method challenges keep a
-> companion index `challenges/idx-{sha256(email)}.json` mapping the email to its
-> live code lookup, so a *wrong* guess (which hashes to a different,
-> non-existent key) can still find the live challenge to increment `attempts` and
+> companion index `challenges/idx-{uid}.json` (the path-safe email) mapping the
+> email to its live code lookup, so a *wrong* guess (whose code hashes to a
+> different, non-existent key) can still find the live challenge to increment `attempts` and
 > burn it — the "`attempts` on that address's live challenge" of §14.4 needs a
 > handle findable without the correct code. A consumed code's index is left in
 > place so a replay resolves to the consumed record and returns `410` rather than
@@ -1318,10 +1318,11 @@ defense in depth against a malformed id inside one user's own tree.
 **The path is never web-reachable (R3).** No endpoint returns a filesystem path:
 `GET /document/{tailor_id}` streams bytes through `FileResponse`, never the
 location, and the static mount serves only `frontend/dist`, never `data/`. The
-account's on-disk directory is `sha256(email)` (§14.3), so the address itself
-appears in no directory name, no log line and no backup filename — the path a
-person's files live at is neither guessable from the outside nor derivable from
-anything the network sees.
+account's on-disk directory is the path-safe email (`twmchoi2010_at_gmail.com`,
+§14.3) — legible to whoever operates the box, but still unreachable from the
+network: nothing the client sees carries it, and it is never returned by any
+route. (Note the trade-off: the address now *does* appear in directory names and
+log lines, so the on-disk store is no longer PII-free — see §14.3.)
 
 What this does *not* claim, stated plainly so nobody assumes otherwise:
 
@@ -1336,18 +1337,19 @@ What this does *not* claim, stated plainly so nobody assumes otherwise:
 
 ### 14.3 Storage layout
 
-The email is the identity, but it is **never** the directory name. Define the
-storage handle once — `uid = sha256(normalize(email))` — and everything on disk
-uses `uid`, a 64-char hex string:
+The email is the identity, and it is also the directory name — made path-safe.
+Define the storage handle once — `uid` is `normalize(email)` with `@` written as
+`_at_` and any character outside `[a-z0-9._+=-]` replaced by `_` — and everything
+on disk uses `uid`, a legible string like `twmchoi2010_at_gmail.com`:
 
 ```
 data/
-├── auth/                              # NEW — the account system's own store
-│   ├── users/{uid}.json               # User record (see 14.4); uid = sha256(email)
+├── auth/                              # the account system's own store
+│   ├── users/{uid}.json               # User record (see 14.4); uid = path-safe email
 │   ├── challenges/{lookup}.json       # code/link record; filename IS the lookup key
 │   ├── sessions/{sha256(cookie)}.json
 │   └── outbox/                        # dev EMAIL_BACKEND=file drops .eml here
-└── users/{uid}/                       # NEW — one root per account
+└── users/{uid}/                       # one root per account, e.g. twmchoi2010_at_gmail.com/
     ├── profiles/{profile_id}/v1.json, latest
     ├── sources/{run_id}/...
     ├── output/{run_id}/output.json
@@ -1361,20 +1363,23 @@ rendering and review code is untouched by Phase 7.
 
 Three layout decisions worth recording:
 
-- **The email is the user-id (R4), but `sha256(email)` is the folder.** The
-  requirement is "the email is the user-id" and "files under `/data/{user_id}`";
-  taken literally that is `data/users/twmchoi2010@gmail.com/`, which is *legal*
-  on Linux but wrong in three ways: it stamps the person's address into every
-  path, log line and backup filename (violating R3's "path never exposed" and
-  leaking PII); it makes case a silent footgun (`A@x.com` vs `a@x.com`); and an
-  address can contain characters (`+`, `.`, and in the local part almost
-  anything) that are awkward-to-dangerous as a path. So the *logical* id — what
-  the user types, what sign-in matches on, what a session carries — is the
-  normalized email, and the *physical* handle is its SHA-256. The email is still
-  the user-id in every sense that matters to a user; it simply never touches the
-  filesystem. `uid` is `^[0-9a-f]{64}$` by construction, so it is structurally
-  incapable of being a reserved name or holding a separator — a stronger
-  guarantee than validating a free-form id.
+- **The email is the user-id (R4), and the path-safe email is the folder.** The
+  requirement is "the email is the user-id" and "files under `/data/{user_id}`",
+  and the folder now follows that literally — `data/users/twmchoi2010_at_gmail.com/`
+  — so an operator can tell whose data a directory holds at a glance. This is a
+  **deliberate reversal** of the original design, which hashed the email to
+  `uid = sha256(normalize(email))` (a 64-char hex string) to keep the address off
+  the filesystem entirely. That bought PII-free paths and logs at the cost of
+  legibility; the project chose legibility. The two remaining risks the hash
+  guarded against are handled directly instead of avoided: **case** is folded by
+  `normalize` (so `A@x.com` and `a@x.com` are one handle), and **dangerous
+  characters** are neutralised by the transform — `@` → `_at_`, everything
+  outside `[a-z0-9._+=-]` → `_`. `uid` matches `^[a-z0-9._+=-]+$` by construction
+  (asserted in `config.user_root`), so it still cannot hold a separator or `..`,
+  and `EmailStr` validation upstream already rejects addresses with a `/`. The
+  logical id — what the user types, what sign-in matches on, what a session
+  carries — remains the normalized email; the handle is now a *legible* function
+  of it rather than an opaque one.
 - **`data/users/{uid}/…`, not `data/{uid}/…`.** A bare `data/{uid}/` would share
   a namespace with the existing `profiles/`, `sources/`, `output/`, `documents/`
   and the new `auth/`; the `users/` prefix costs one path segment and makes
@@ -1577,7 +1582,7 @@ flowchart TD
     C -- yes --> L[load auth/sessions/sha256]
     L -- missing/expired --> U
     L -- valid --> USR["session -> email (the user-id)"]
-    USR --> ROOT["root = DATA_DIR/users/sha256(email)"]
+    USR --> ROOT["root = DATA_DIR/users/{path-safe email}"]
     ROOT --> ID{"path id matches [A-Za-z0-9_-]{1,64}?"}
     ID -- no --> B4[400]
     ID -- yes --> J["p = root / kind / id  (resolve + is_relative_to root)"]
@@ -1602,8 +1607,9 @@ Shape of the change:
   updated** — a store that defaulted to a global root would let a missed call
   site silently write into the shared tree.
 - **`config.user_root(email)`** is the single place `DATA_DIR/"users"/uid` is
-  spelled: it normalizes the email, computes `uid = sha256(...)`, asserts it
-  against `^[0-9a-f]{64}$` (belt-and-braces — a hash always matches), and returns
+  spelled: it normalizes the email, computes `uid` (the path-safe email), asserts
+  it against `^[a-z0-9._+=-]+$` (belt-and-braces — the transform always matches),
+  and returns
   the path. A `_within(root, path)` helper (`Path.resolve()` + `is_relative_to`)
   is asserted by each store before it opens anything.
 - **`404`, never `403`**, for an id that exists under another root. A `403`
@@ -1621,9 +1627,10 @@ a purely storage-focused change:
    id could resume someone else's paused, human-review run. Namespaced to
    `f"{uid}:{tailor_id}"`.
 3. **Logs.** `set_run_id` gains a companion `set_user`, which records the
-   **`uid`** (the `sha256(email)` handle), *not* the address — because the
-   user-id is now the email (PII), the pseudonymous handle used for attribution
-   has to be the hash. Codes, link tokens, session cookies and raw email
+   **`uid`** (the path-safe email handle) for attribution. Since the handle is now
+   the address made path-safe rather than a hash, log lines carry the email — an
+   accepted consequence of the legible-handle choice (§14.3), not pseudonymous.
+   Codes, link tokens, session cookies and raw email
    addresses are never logged; `uid` is the safe handle for support work, and it
    ties a log line back to an account without a single line of the file holding
    the person's email.
@@ -1698,7 +1705,7 @@ through the stores and the auth-off mode cannot drift into being the untested
 one.
 
 Existing data is moved by `scripts/migrate_to_users.py --email you@example.com`:
-create the account (verified), compute `uid = sha256(normalize(email))`, then
+create the account (verified), compute `uid` (the path-safe email), then
 `os.replace` `data/{profiles,sources,output,documents}` into
 `data/users/{uid}/`. Idempotent, refuses to run if the target root is non-empty,
 and prints the email→uid mapping. A rename within one filesystem means it is
@@ -1801,7 +1808,7 @@ Phase 6.c behaviour must survive).
 
 1. **7.a** — `mailer.py` + config + the `file` backend, with tests. Nothing else
    works without a testable way to send mail.
-2. **7.b** — the auth store (`src/utils/auth_store.py`): the `uid = sha256(email)`
+2. **7.b** — the auth store (`src/utils/auth_store.py`): the `uid` (path-safe email)
    identity, the challenge (code + link) and session lifecycles, and the
    `/auth/*` routes with R6 enforced; still no enforcement on business routes.
 3. **7.c** — per-user roots: store signatures take `email`, `config.user_root`,

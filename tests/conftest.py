@@ -17,7 +17,7 @@ from src.models.schemas import (
 
 # The account the store/graph tests write under (Phase 7.c). Every store call
 # takes the owner's email first; tests use this one address, whose data lands
-# under `data/users/{sha256(TEST_EMAIL)}/`.
+# under `data/users/{path-safe TEST_EMAIL}/`, e.g. `tester_at_example.com`.
 TEST_EMAIL = "tester@example.com"
 
 

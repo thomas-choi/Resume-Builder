@@ -706,7 +706,8 @@ successful sign-up or sign-in sets an HttpOnly session cookie
 > **Enforcement is live (7.d):** the session established here is what the business
 > routes require. With `AUTH_ENABLED=true` (default) `/ingest`, `/profile/*`,
 > `/tailor*` and `/document/*` all `401` without a session and root every write
-> under `data/users/{sha256(email)}/`; a cross-account id is a `404`. Set
+> under `data/users/{path-safe email}/` (e.g. `you_at_example.com`); a
+> cross-account id is a `404`. Set
 > `AUTH_ENABLED=false` to skip login entirely (single-user mode). The frontend
 > `AuthGate` drives this flow in the browser.
 
