@@ -34,6 +34,7 @@ auth_router = APIRouter(prefix="/auth", tags=["auth"])
 def _check_origin(request: Request) -> None:
     """Cheap second gate behind SameSite: a present ``Origin`` must be allowed."""
     origin = request.headers.get("origin")
+    logger.debug("auth._check_origin: origin=%s allowed=%s", origin, config.AUTH_ALLOWED_ORIGINS)
     if origin and origin.rstrip("/") not in config.AUTH_ALLOWED_ORIGINS:
         raise HTTPException(status_code=403, detail="bad origin")
 
