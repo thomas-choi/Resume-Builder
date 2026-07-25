@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from dotenv import load_dotenv
+import sys; 
 
 load_dotenv()
 
@@ -113,6 +114,23 @@ def _flag(name: str, default: str = "true") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _local_loopback_aliases() -> frozenset[str]:
+    """Common loopback origins accepted when the app is configured for local dev.
+
+    Browsers may reach the same service through either `localhost` or
+    `127.0.0.1`, so when the app is running on loopback we accept both by
+    default unless the allow-list is explicitly overridden.
+    """
+    # print(f"*** ==>   _local_loopback_aliases: PUBLIC_HOST={PUBLIC_HOST} API_PORT={API_PORT}")
+    # sys.stdout.flush()
+
+    if PUBLIC_HOST not in ("localhost", "127.0.0.1", "0.0.0.0"):
+        return frozenset(
+            f"{PUBLIC_SCHEME}://{host}:{API_PORT}" for host in ("localhost", "127.0.0.1")
+        )
+    return frozenset()
+
+
 def _origins(name: str, default: str) -> frozenset[str]:
     """Parse a comma-separated origin allow-list, trimming a trailing slash.
 
@@ -120,7 +138,17 @@ def _origins(name: str, default: str) -> frozenset[str]:
     ``http://localhost:8000,http://127.0.0.1:8000``. Empty entries are dropped.
     """
     raw = os.getenv(name, default)
-    return frozenset(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
+    values = frozenset(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
+
+    # print(f"*** ==>   _origins: {name} = {values} (raw={raw!r})")
+    # sys.stdout.flush()
+
+    if "localhost" not in raw:
+        values |= _local_loopback_aliases()
+    # print(f"*** ==>   _origins: {name} = {values} (after local aliases)")
+    # sys.stdout.flush()
+
+    return values
 
 
 # Mail delivery (§14.9). `file` (default) drops a complete .eml into the outbox
