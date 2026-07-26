@@ -108,6 +108,12 @@ def _no_token(monkeypatch):
     monkeypatch.setattr(config, "GITHUB_INCLUDE_PRIVATE", True)
     monkeypatch.setattr(config, "GITHUB_MAX_CONTRIBUTION_PROBES", 150)
     monkeypatch.setattr(config, "GITHUB_MAX_ORG_REPOS", 20)
+    # Phase 10 analysis is gated on a token, so these defaults are inert until
+    # a test opts into one.
+    monkeypatch.setattr(config, "GITHUB_ANALYZE_DEPTH", "standard")
+    monkeypatch.setattr(config, "GITHUB_MAX_ANALYZED_REPOS", 25)
+    monkeypatch.setattr(config, "GITHUB_MAX_MANIFESTS_PER_REPO", 4)
+    monkeypatch.setattr(config, "GITHUB_LOC_MODE", "estimate")
 
 
 def test_fetch_github_profile_mocked():
@@ -643,3 +649,268 @@ def test_free_text_source():
     doc = free_text_source("  I also mentor junior devs.  ")
     assert doc.id == "free_text"
     assert doc.raw_text == "I also mentor junior devs."
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 — repository depth: declared technologies, scale and complexity
+# ---------------------------------------------------------------------------
+
+_ANALYSIS_TREE = [
+    {"path": "src", "type": "tree"},
+    {"path": "src/engine.py", "type": "blob", "size": 40000, "sha": "s1"},
+    {"path": "tests", "type": "tree"},
+    {"path": "tests/test_engine.py", "type": "blob", "size": 8000, "sha": "s2"},
+    {"path": "requirements.txt", "type": "blob", "size": 100, "sha": "r1"},
+    {"path": "Dockerfile", "type": "blob", "size": 100, "sha": "d1"},
+    {"path": ".github/workflows/ci.yml", "type": "blob", "size": 100, "sha": "w1"},
+    {"path": "node_modules/left-pad/index.js", "type": "blob", "size": 500000, "sha": "x"},
+]
+
+_ANALYSIS_BLOBS = {
+    "r1": "langgraph>=0.2\nfastapi>=0.115\ntorch==2.1.0\ntenacity\n",
+    "d1": "FROM python:3.11-slim\n",
+    "w1": "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n",
+}
+
+_ANALYSED_REPO = _repo(
+    "backtester",
+    "alice",
+    description="Distributed backtesting engine",
+    topics=["quant", "langgraph"],
+    created_at="2023-02-11T09:00:00Z",
+    pushed_at="2026-07-20T18:30:00Z",
+    homepage="https://backtester.example",
+    license={"spdx_id": "MIT"},
+    default_branch="main",
+)
+
+
+def _analysis_handler(request: httpx.Request) -> httpx.Response:
+    """The default handler plus a tree, blobs and depth calls for backtester."""
+    path = request.url.path
+    if path == "/users/alice/repos":
+        return httpx.Response(200, json=[_ANALYSED_REPO])
+    if path == "/repos/alice/backtester/git/trees/main":
+        return httpx.Response(200, json={"tree": _ANALYSIS_TREE, "truncated": False})
+    if path.startswith("/repos/alice/backtester/git/blobs/"):
+        sha = path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200,
+            json={
+                "content": base64.b64encode(_ANALYSIS_BLOBS[sha].encode()).decode(),
+                "encoding": "base64",
+            },
+        )
+    if path == "/repos/alice/backtester/contributors":
+        return httpx.Response(
+            200,
+            json=[
+                {"login": "alice", "contributions": 1102},
+                {"login": "bob", "contributions": 102},
+            ],
+        )
+    if path == "/repos/alice/backtester/releases":
+        return httpx.Response(
+            200,
+            json=[{"tag_name": "v2.0"}],
+            headers={
+                "Link": f'<{API_BASE}/repos/alice/backtester/releases?page=12>; rel="last"'
+            },
+        )
+    if path == "/search/issues":
+        return httpx.Response(200, json={"items": []})
+    return _handler(request)
+
+
+def _analysed_doc(monkeypatch, depth="standard") -> str:
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "ghp-test")
+    monkeypatch.setattr(config, "GITHUB_ANALYZE_DEPTH", depth)
+    return fetch_github_profile("alice", client=_client(_analysis_handler)).raw_text
+
+
+def test_declared_technologies_name_the_manifest_they_came_from(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert (
+        "Declared technologies (from requirements.txt, Dockerfile): LangGraph, "
+        "FastAPI, PyTorch, Python" in text
+    )
+
+
+def test_implied_domains_never_appear_without_their_evidence(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+    line = next(
+        l for l in text.splitlines() if l.startswith("Domains implied by those")
+    )
+
+    # Each domain carries the declarations that implied it — the one
+    # inferential line in the block, and the reason it is allowed at all.
+    assert "Agentic AI (langgraph>=0.2)" in line
+    assert "Deep Learning (torch==2.1.0)" in line
+    assert "REST APIs (fastapi>=0.115)" in line
+
+
+def test_unmapped_dependency_reaches_the_document_as_a_literal_fact(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert (
+        "Other declared dependencies (no known technology mapping): tenacity" in text
+    )
+    # …but the CI action and the base image are not "dependencies".
+    assert "actions/checkout" not in text
+
+
+def test_scale_lines_are_hedged_and_carry_their_method(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert "Code size: 48 KB across 2 source files (Python 12 KB" in text
+    assert "approximately 420 lines, estimated from language byte counts" in text
+    assert "Structure: 2 directories, maximum path depth 2; 1 test file" in text
+    assert (
+        "Engineering practices: Docker, GitHub Actions CI, Automated tests" in text
+    )
+    # 3 practices only; without the deep-depth commit and contributor signals
+    # the band is deliberately conservative.
+    assert "Scale and complexity: small (banded from" in text
+
+
+def test_vendored_code_is_excluded_from_every_count(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    # node_modules holds 500 KB and one .js file; neither may be claimed.
+    assert "500 KB" not in text
+    assert "3 source files" not in text
+
+
+def test_band_says_so_when_signals_were_not_collected(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert "banded from the signals available above" in text
+    assert "may understate" in text
+
+
+def test_deep_depth_adds_authorship_and_releases(monkeypatch):
+    text = _analysed_doc(monkeypatch, depth="deep")
+
+    assert "1,204 commits" in text
+    assert "12 releases" in text
+    assert (
+        "Authorship: 2 contributors; the user authored 1,102 of 1,204 commits "
+        "(primary author)" in text
+    )
+    assert "banded from the file, language, practice, commit and contributor counts" in text
+
+
+def test_zero_cost_extras_are_rendered(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert "Topics: quant, langgraph" in text
+    assert "Project homepage: https://backtester.example" in text
+    assert "License: MIT" in text
+    assert "Activity: created 2023-02-11, last pushed 2026-07-20" in text
+    assert (
+        "What it does (first paragraph of the README): A distributed engine." in text
+    )
+
+
+def test_archived_repo_is_flagged_so_it_is_not_tailored_as_current(monkeypatch):
+    archived = dict(_ANALYSED_REPO, archived=True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/alice/repos":
+            return httpx.Response(200, json=[archived])
+        return _analysis_handler(request)
+
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "ghp-test")
+    doc = fetch_github_profile("alice", client=_client(handler))
+
+    assert "Repository status: archived (no longer maintained)" in doc.raw_text
+
+
+def test_analysis_block_sits_between_languages_and_the_readme(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    assert (
+        text.index("Languages: Python")
+        < text.index("Declared technologies")
+        < text.index("Scale and complexity")
+        < text.index("README excerpt:")
+    )
+
+
+def test_analysed_document_still_splits_and_round_trips(monkeypatch):
+    text = _analysed_doc(monkeypatch)
+
+    header, chunks = split_repo_sections(text)
+    assert [c.repo for c in chunks] == ["alice/backtester"]
+    assert render_repo_document(header, chunks) == text
+
+
+def test_no_token_means_no_analysis_calls_at_all():
+    """The anonymous 60/hr limit cannot fund the depth calls — hard gate."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return _analysis_handler(request)
+
+    doc = fetch_github_profile("alice", client=_client(handler))
+
+    assert not any("/git/trees/" in path for path in seen)
+    assert "Declared technologies" not in doc.raw_text
+    # The zero-call extras survive without a token.
+    assert "Topics: quant, langgraph" in doc.raw_text
+
+
+def test_analyze_depth_off_restores_phase_9_rendering(monkeypatch):
+    text = _analysed_doc(monkeypatch, depth="off")
+
+    assert "Declared technologies" not in text
+    assert "Scale and complexity" not in text
+    assert "Languages: Python" in text
+
+
+def test_analysis_is_capped_by_max_analyzed_repos(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_MAX_ANALYZED_REPOS", 0)
+
+    text = _analysed_doc(monkeypatch)
+
+    assert "Declared technologies" not in text
+
+
+def test_external_repos_gain_nothing_from_phase_10(monkeypatch):
+    """A repo the user does not own describes someone else's project."""
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "ghp-test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search/issues":
+            return httpx.Response(
+                200, json={"items": [_pr("pallets/flask", "Fix teardown")]}
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(200, json={"data": {"user": {}}})
+        return _analysis_handler(request)
+
+    doc = fetch_github_profile("alice", client=_client(handler))
+    external = doc.raw_text.split("## Contributions to external repositories")[1]
+
+    assert "Declared technologies" not in external
+    assert "Scale and complexity" not in external
+
+
+def test_rate_limited_analysis_falls_back_to_metadata_rendering(monkeypatch):
+    """A 403 on the tree must cost the depth block, not the ingest."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/git/trees/" in request.url.path:
+            return httpx.Response(403, json={"message": "rate limit exceeded"})
+        return _analysis_handler(request)
+
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "ghp-test")
+    doc = fetch_github_profile("alice", client=_client(handler))
+
+    assert "Declared technologies" not in doc.raw_text
+    assert "Scale and complexity" not in doc.raw_text
+    # Everything that costs nothing survives.
+    assert "Languages: Python" in doc.raw_text
+    assert "Activity: created 2023-02-11, last pushed 2026-07-20" in doc.raw_text
+    assert "Topics: quant, langgraph" in doc.raw_text

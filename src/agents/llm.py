@@ -22,12 +22,17 @@ def _mask_sensitive(kwargs: dict[str, Any]) -> dict[str, Any]:
     return masked
 
 
-def make_llm(model: str, max_tokens: int | None = None):
+def make_llm(
+    model: str, max_tokens: int | None = None, temperature: float | None = None
+):
     """Return a LangChain-compatible chat model configured from src.config.
 
     Args:
         model: Model id for the selected provider (from src.config tiering).
         max_tokens: Output token cap; defaults to LLM_MAX_TOKENS.
+        temperature: Sampling temperature for this stage (callers pass their
+            `*_TEMPERATURE` setting); defaults to LLM_TEMPERATURE when unset,
+            because the stages want different sampling from the same provider.
 
     Returns:
         A LangChain chat model for the provider in LLM_PROVIDER.
@@ -45,8 +50,9 @@ def make_llm(model: str, max_tokens: int | None = None):
     }
     # Current Claude models (Sonnet 5 / Haiku 4.5 tiering defaults) reject
     # non-default sampling params, so temperature is sent only when set.
-    if config.LLM_TEMPERATURE is not None:
-        kwargs["temperature"] = config.LLM_TEMPERATURE
+    resolved = config.LLM_TEMPERATURE if temperature is None else temperature
+    if resolved is not None:
+        kwargs["temperature"] = resolved
     if config.LLM_BASE_URL:
         kwargs["base_url"] = config.LLM_BASE_URL
 

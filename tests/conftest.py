@@ -22,10 +22,33 @@ TEST_EMAIL = "tester@example.com"
 
 
 class RawMessage:
-    """Minimal stand-in for an AIMessage carrying structured-output tool calls."""
+    """Minimal stand-in for an AIMessage carrying structured-output tool calls.
 
-    def __init__(self, args: dict | None = None, name: str = "SourceExtraction"):
+    `invalid_args` is the other list LangChain fills: a tool call whose argument
+    string did not parse as JSON stays a string in `invalid_tool_calls` and is
+    absent from `tool_calls`.
+    """
+
+    def __init__(
+        self,
+        args: dict | None = None,
+        name: str = "SourceExtraction",
+        invalid_args: str | None = None,
+        error: str = "arguments are not valid JSON",
+    ):
         self.tool_calls = [] if args is None else [{"name": name, "args": args}]
+        self.invalid_tool_calls = (
+            []
+            if invalid_args is None
+            else [
+                {
+                    "name": name,
+                    "args": invalid_args,
+                    "error": error,
+                    "type": "invalid_tool_call",
+                }
+            ]
+        )
 
 
 class FakeLLM:

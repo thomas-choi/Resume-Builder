@@ -620,6 +620,27 @@ If you'd rather not build JSON by hand at all, `GET /` redirects to `/docs`
 client-side re-run (`approve_flagged`), not a resumable server-side review —
 that arrives in Phase 4.
 
+> **Phase 5.d (2026-07-26) — no API change.** Extraction retries, tool-call JSON
+> repair and per-stage temperature are internal to the extraction node: no new
+> request or response fields, no status-code change, and `source_errors` /
+> `warning` events keep the exact shape Phase 5.c introduced. The *content* of
+> `source_errors` shrinks — an item that fails one sampled draw is now re-asked
+> instead of being reported — and the new operator settings
+> (`EXTRACTION_MAX_ATTEMPTS`, `EXTRACTION_TEMPERATURE`, `SYNTHESIS_TEMPERATURE`,
+> `TAILORING_TEMPERATURE`, `VALIDATION_TEMPERATURE`, `COVER_LETTER_TEMPERATURE`,
+> `REVIEW_TEMPERATURE`) are env vars, never request fields.
+
+> **Phase 10 (2026-07-25) — no API change.** Repository depth analysis (declared
+> technologies, scale, complexity) is internal to GitHub ingestion: `POST /ingest`
+> and `POST /github/load` take the same `github_username` / `github_token` and
+> return the same shapes. What changes is the *content* — the staged GitHub
+> document (`GET`/`PUT /github/{run_id}`) carries ~12-18 more lines per
+> repository, and the resulting `CareerProfile` has more populated
+> `Project.technologies` and `skills`. Depth is an operator setting
+> (`GITHUB_ANALYZE_DEPTH`, `GITHUB_MAX_ANALYZED_REPOS`,
+> `GITHUB_MAX_MANIFESTS_PER_REPO`, `GITHUB_LOC_MODE`), never a request field, and
+> analysis is skipped entirely when no token is available.
+
 > **Phase 1.e (2026-07-21) — no API change.** Null-tolerant extraction schemas
 > and item-level salvage are internal: no new fields, parameters, or status
 > codes. `POST /ingest` simply stops returning 500 when a source contains an

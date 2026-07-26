@@ -82,7 +82,7 @@ def test_write_brief_runs_the_tool_loop(monkeypatch):
             AIMessage(content="flag-0 claims a team size your profile never mentions."),
         ]
     )
-    monkeypatch.setattr(review, "make_llm", lambda model: llm)
+    monkeypatch.setattr(review, "make_llm", lambda model, **kw: llm)
 
     brief = review.write_brief(_request(), JobRequirements(title="Backend Engineer"))
 
@@ -97,7 +97,7 @@ def test_write_brief_runs_the_tool_loop(monkeypatch):
 
 def test_write_brief_returns_text_without_any_tool_call(monkeypatch):
     llm = ScriptedLLM([AIMessage(content="Nothing to look up.")])
-    monkeypatch.setattr(review, "make_llm", lambda model: llm)
+    monkeypatch.setattr(review, "make_llm", lambda model, **kw: llm)
     assert review.write_brief(_request()) == "Nothing to look up."
 
 
@@ -105,12 +105,12 @@ def test_write_brief_handles_anthropic_content_blocks(monkeypatch):
     llm = ScriptedLLM(
         [AIMessage(content=[{"type": "text", "text": "Block-shaped answer."}])]
     )
-    monkeypatch.setattr(review, "make_llm", lambda model: llm)
+    monkeypatch.setattr(review, "make_llm", lambda model, **kw: llm)
     assert review.write_brief(_request()) == "Block-shaped answer."
 
 
 def test_a_failing_agent_degrades_to_no_brief(monkeypatch):
-    def explode(model):
+    def explode(model, **kw):
         raise RuntimeError("provider exploded")
 
     monkeypatch.setattr(review, "make_llm", explode)
@@ -126,14 +126,14 @@ def test_the_tool_budget_is_bounded(monkeypatch):
         ],
     )
     llm = ScriptedLLM([call] * 10)
-    monkeypatch.setattr(review, "make_llm", lambda model: llm)
+    monkeypatch.setattr(review, "make_llm", lambda model, **kw: llm)
     monkeypatch.setattr(config, "REVIEW_MAX_TOOL_ITERATIONS", 3)
     assert review.write_brief(_request()) == ""
     assert len(llm.conversations) == 3
 
 
 def test_disabling_the_agent_skips_the_call(monkeypatch):
-    def explode(model):
+    def explode(model, **kw):
         raise AssertionError("the LLM must not be called when disabled")
 
     monkeypatch.setattr(review, "make_llm", explode)
@@ -146,7 +146,7 @@ def test_a_missing_skills_dir_degrades_gracefully(monkeypatch, tmp_path):
     # still a working brief.
     monkeypatch.setattr(config, "SKILLS_DIR", tmp_path / "absent")
     llm = ScriptedLLM([AIMessage(content="Brief without skills.")])
-    monkeypatch.setattr(review, "make_llm", lambda model: llm)
+    monkeypatch.setattr(review, "make_llm", lambda model, **kw: llm)
     agent = review.ReviewAgent()
     assert agent.tools == []
     assert agent.write_brief(_request()) == "Brief without skills."

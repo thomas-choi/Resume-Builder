@@ -298,7 +298,7 @@ class ReviewAgent(AgentBase):
 
     def get_llm(self):
         """Use this project's factory: model tiering, provider switch, one mock point."""
-        return make_llm(self.config.llm_model)
+        return make_llm(self.config.llm_model, temperature=config.REVIEW_TEMPERATURE)
 
     def write_brief(
         self, request: ReviewRequest, job_requirements: JobRequirements | None = None

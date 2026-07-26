@@ -1,5 +1,6 @@
 """Extraction agent with mocked LLM: source ids are enforced in code."""
 
+import json
 import logging
 
 import httpx
@@ -187,6 +188,205 @@ def test_extract_one_reraises_without_a_tool_call(monkeypatch):
         extraction.extract_one(_doc())
 
 
+def test_malformed_tool_call_json_is_repaired(monkeypatch, caplog):
+    """The failure that skipped `thomas-choi/myFinData`: one extra `}`.
+
+    The arguments were complete — a full project object — but the provider
+    appended a stray brace, so LangChain filed the call under
+    `invalid_tool_calls` and `tool_calls` was empty. Reading only the parsed
+    list discarded an otherwise perfect answer.
+    """
+    payload = json.dumps(
+        {
+            "name": "Thomas Choi",
+            "projects": [
+                {"name": "myFinData", "description": "pipeline", "source": "x"}
+            ],
+        }
+    )
+    fake = FakeLLM(
+        {
+            "parsed": None,
+            "parsing_error": None,
+            "raw": RawMessage(None, invalid_args=payload + "}"),
+        }
+    )
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with caplog.at_level(logging.WARNING):
+        result = extraction.extract_one(_doc()).extraction
+
+    assert [p.name for p in result.projects] == ["myFinData"]
+    assert result.projects[0].source == "cv_docx:resume.docx"
+    assert "repaired malformed tool-call arguments" in caplog.text
+    assert len(fake.calls) == 1  # repaired in place, no retry needed
+
+
+def test_unrepairable_tool_call_json_is_reported_as_such(monkeypatch, caplog):
+    """Truncated arguments cannot be repaired — but must not log as `tool_calls=0`."""
+    fake = FakeLLM(
+        {
+            "parsed": None,
+            "parsing_error": None,
+            "raw": RawMessage(None, invalid_args='{"name": "Thomas", "projects": [{"na'),
+        }
+    )
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with caplog.at_level(logging.WARNING), pytest.raises(ValueError):
+        extraction.extract_one(_doc())
+
+    assert "invalid_tool_calls=1" in caplog.text
+    assert "not valid JSON" in caplog.text
+
+
+def test_json_encoded_list_fields_are_decoded(monkeypatch, caplog):
+    """Silent loss of `thomas-choi/playbook`: lists arrived as JSON strings.
+
+    Every list field was dropped as unparseable, `attempted` stayed 0, and an
+    extraction holding nothing but a name was returned as a success.
+    """
+    args = {
+        "name": "Thomas Choi",
+        "experiences": "[]",
+        "projects": json.dumps(
+            [{"name": "playbook", "description": "options playbook", "source": "x"}]
+        ),
+        "skills": json.dumps([{"name": "Jupyter Notebook", "category": "Library"}]),
+    }
+    fake = FakeLLM(_failed_envelope(args))
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with caplog.at_level(logging.WARNING):
+        result = extraction.extract_one(_doc()).extraction
+
+    assert [p.name for p in result.projects] == ["playbook"]
+    assert [s.name for s in result.skills] == ["Jupyter Notebook"]
+    assert result.experiences == []
+
+
+def test_salvage_never_returns_a_silently_empty_extraction(monkeypatch):
+    """Dropping every content field must raise, not report a successful nothing."""
+    args = {
+        "name": "Thomas Choi",
+        "projects": "false",
+        "skills": "false",
+        "certifications": "false",
+    }
+    fake = FakeLLM(_failed_envelope(args))
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with pytest.raises((ValueError, ValidationError)):
+        extraction.extract_one(_doc())
+
+
+def test_a_genuinely_empty_source_is_still_a_success(monkeypatch):
+    """A source with nothing to extract is not a failure — nothing was dropped."""
+    fake = FakeLLM(SourceExtraction(name="Thomas Choi"))
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    result = extraction.extract_one(_doc()).extraction
+
+    assert result.name == "Thomas Choi"
+    assert result.projects == []
+
+
+def test_an_unusable_response_is_retried(monkeypatch):
+    """Structured output is sampled: re-ask before blaming the document."""
+    monkeypatch.setattr(config, "EXTRACTION_MAX_ATTEMPTS", 3)
+    fake = FakeLLM(
+        [
+            {"parsed": None, "raw": RawMessage(None), "parsing_error": None},
+            SourceExtraction(
+                name="Thomas Choi",
+                projects=[Project(name="myFinData", description="d", source="x")],
+            ),
+        ]
+    )
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    result = extraction.extract_one(_doc()).extraction
+
+    assert [p.name for p in result.projects] == ["myFinData"]
+    assert len(fake.calls) == 2  # one bad draw, then a good one
+
+
+def test_a_lossy_draw_is_re_asked_and_the_clean_one_wins(monkeypatch):
+    """Salvage keeping the project but losing `skills` is a lossy answer.
+
+    Observed live on the repaired path: `"skills": "false"` cost that whole
+    field. It is worth one more draw, and the clean draw is what is kept.
+    """
+    monkeypatch.setattr(config, "EXTRACTION_MAX_ATTEMPTS", 3)
+    lossy = _failed_envelope(
+        {
+            "name": "Thomas Choi",
+            "projects": [{"name": "myFinData", "description": "d", "source": "x"}],
+            "skills": "false",
+        }
+    )
+    clean = SourceExtraction(
+        name="Thomas Choi",
+        projects=[Project(name="myFinData", description="d", source="x")],
+        skills=[Skill(name="Python", category="language")],
+    )
+    fake = FakeLLM([lossy, clean])
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    result = extraction.extract_one(_doc()).extraction
+
+    assert [s.name for s in result.skills] == ["Python"]
+    assert len(fake.calls) == 2
+
+
+def test_a_persistently_lossy_draw_is_still_returned(monkeypatch, caplog):
+    """Re-asking is best-effort: a partial extraction beats no extraction."""
+    monkeypatch.setattr(config, "EXTRACTION_MAX_ATTEMPTS", 2)
+    lossy = _failed_envelope(
+        {
+            "name": "Thomas Choi",
+            "projects": [{"name": "myFinData", "description": "d", "source": "x"}],
+            "skills": "false",
+        }
+    )
+    fake = FakeLLM(lossy)
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with caplog.at_level(logging.WARNING):
+        result = extraction.extract_one(_doc()).extraction
+
+    assert [p.name for p in result.projects] == ["myFinData"]
+    assert result.skills == []
+    assert len(fake.calls) == 2
+    assert "keeping the partial extraction" in caplog.text
+
+
+def test_retries_are_bounded_and_the_last_error_surfaces(monkeypatch):
+    monkeypatch.setattr(config, "EXTRACTION_MAX_ATTEMPTS", 2)
+    error = ValueError("no tool call")
+    fake = FakeLLM({"parsed": None, "raw": RawMessage(None), "parsing_error": error})
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with pytest.raises(ValueError, match="no tool call"):
+        extraction.extract_one(_doc())
+    assert len(fake.calls) == 2
+
+
+def test_extraction_uses_its_own_temperature(monkeypatch):
+    """Extraction is transcription: it takes the extraction tier's temperature."""
+    monkeypatch.setattr(config, "EXTRACTION_TEMPERATURE", 0.1)
+    seen: dict = {}
+
+    def factory(model, **kwargs):
+        seen.update(kwargs)
+        return FakeLLM(SourceExtraction(name="Thomas Choi"))
+
+    monkeypatch.setattr(extraction, "make_llm", factory)
+    extraction.extract_one(_doc())
+
+    assert seen["temperature"] == 0.1
+
+
 def test_extract_one_requests_raw_output(monkeypatch):
     fake = FakeLLM(SourceExtraction(name="Alice Smith"))
     monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
@@ -358,6 +558,43 @@ def test_failed_batch_isolates_to_the_offending_repo(monkeypatch, caplog):
     assert "alice/repo-5" in result.pruned_text
     assert "## Owned repositories" in result.pruned_text
     assert "retrying its 3 repos one at a time" in caplog.text
+
+
+def test_a_flaky_repo_is_retried_instead_of_skipped(monkeypatch):
+    """The reported symptom: "Skipped 1 — ... returned no usable output".
+
+    One bad draw on `alice/repo-4` used to be terminal for that repo. It now
+    costs a retry and the repo lands in the profile, with nothing reported to
+    the UI as skipped.
+    """
+    monkeypatch.setattr(config, "GITHUB_TOKEN", None)
+    monkeypatch.setattr(config, "GITHUB_INCLUDE_CONTRIBUTIONS", False)
+    monkeypatch.setattr(config, "GITHUB_REPOS_PER_EXTRACTION", 3)
+    monkeypatch.setattr(config, "EXTRACTION_MAX_ATTEMPTS", 3)
+    failures = {"alice/repo-4": 2}  # fails twice, then answers
+
+    def respond(messages):
+        prompt = messages[1][1]
+        for repo, left in failures.items():
+            if f"{repo}\n" in prompt and left:
+                failures[repo] -= 1
+                raise ValueError("no tool call returned")
+        names = [f"alice/repo-{i}" for i in range(6) if f"alice/repo-{i}\n" in prompt]
+        return SourceExtraction(
+            name="Alice Smith",
+            projects=[Project(name=n, description="d", source="WRONG") for n in names],
+        )
+
+    fake = FakeLLM(respond)
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    result = extraction.extract_one(_github_doc_with_repos(6))
+
+    assert result.errors == []
+    assert result.pruned_text is None  # nothing dropped, archive stands as fetched
+    assert [p.name for p in result.extraction.projects] == [
+        f"alice/repo-{i}" for i in range(6)
+    ]
 
 
 def test_github_extraction_raises_only_when_every_repo_fails(monkeypatch):

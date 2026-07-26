@@ -125,6 +125,18 @@ vanished from the profile. Now a problem repository costs you that repository
 and nothing else — it is named in the skipped list, and the rest of your work
 still arrives.
 
+**And a repository is only given up on after several tries.** Reading a source is
+not deterministic: the same repository can be read perfectly on one attempt and
+come back garbled on the next, which is how a repository that reads correctly
+nineteen times out of twenty ended up in the skipped list ("Skipped 1 — …
+returned no usable output") on a single unlucky run. Each read is now retried
+before anything is reported as skipped, and answers that arrive *slightly*
+malformed are repaired instead of thrown away. The practical effect: the skipped
+list stays for genuine problems, and re-running the same sources no longer gives
+a different profile each time. A read that keeps coming back incomplete is kept
+as far as it got rather than discarded — you get the repository, minus whatever
+part could not be read.
+
 By default each ingest creates a brand-new profile. To instead fold fresh
 sources into a profile you already have — say you land a new role and want to
 re-ingest an updated résumé — pass that profile's id when ingesting; the result
@@ -380,3 +392,42 @@ the app is shared (the file-based fallback above is a solo-install convenience),
 and everything anyone uploads now lives on that VM, so the PII handling in
 OPERATIONS.md → "Data management" applies to other people's résumés too. Setup
 is OPERATIONS.md → "Cloud deployment (Docker Hub → VM)".
+
+*Repository depth (Phase 10, 2026-07-25).* GitHub projects are now described by
+the stack they actually use, not just by the language they are written in.
+Before this, a LangGraph agent service and a Django CMS both read as
+"Python, 100%", so a job description asking for "agentic systems", "FastAPI" or
+"deep learning" had nothing to match against. Each owned or organization
+repository now carries, in the source document you review before building a
+profile:
+
+- **Declared technologies**, read from the repository's own `requirements.txt`,
+  `pyproject.toml`, `package.json`, `pom.xml`, `go.mod`, `CMakeLists.txt`,
+  `Dockerfile` and CI files — with the file they came from named.
+- **Problem domains** those dependencies imply (Agentic AI, Deep Learning, REST
+  APIs…), always printed with the dependencies that implied them.
+- **Size and structure** — code size, source-file count, an *approximate* line
+  count, directories, depth and test files, with vendored code excluded.
+- **Engineering practices** — CI, Docker, Kubernetes, Terraform, automated tests.
+- **Activity and authorship** — created/last-pushed dates, and (at `deep`
+  analysis) how many of the project's commits are yours, phrased as sole author,
+  primary author, major contributor or contributor.
+- **A complexity band** — small, moderate, substantial or large, computed by
+  counting, never by asking a model, and always printed above the counts it came
+  from.
+- **Free context**: repository topics, homepage, licence, an "archived" flag so
+  a dead 2019 repo is not tailored as current work, and the README's first
+  paragraph labelled "What it does".
+
+Three things stay deliberately unchanged. Repositories you contributed to but do
+not own gain **nothing** from this — the project is someone else's, and your
+merged pull requests remain the whole claim. Every estimated or banded figure is
+written with its hedge ("approximately", "estimated from", "banded from"), and
+the extraction rules forbid restating it without one. And the whole enriched
+document still passes through the Phase 9 review window, so you can trim
+anything you would rather not put in front of an LLM.
+
+This needs a GitHub token: without one the extra reads would exhaust the
+anonymous API budget, so analysis is skipped and repositories look exactly as
+they did before. Operators can turn it off or take it deeper with
+`GITHUB_ANALYZE_DEPTH` (OPERATIONS.md).

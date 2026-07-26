@@ -51,6 +51,8 @@ import httpx
 
 from src import config
 from src.models.schemas import SourceDocument
+from src.tools import repo_analysis
+from src.tools.repo_analysis import RepoAnalysis
 
 logger = logging.getLogger(__name__)
 
@@ -349,14 +351,19 @@ def _graphql(
 
 def _graphql_contributions(
     client: httpx.Client, username: str, token: str | None
-) -> tuple[dict[str, dict], dict[str, int]]:
+) -> tuple[dict[str, dict], dict[str, int], dict[str, list[int]]]:
     """Contributed repos + per-repo commit counts via GraphQL (token required).
 
     ``contributionsCollection`` defaults to the **last 12 months**, so commit
     counts are collected by looping ``from``/``to`` over the user's active years.
+    Because that loop already runs per year, the years in which the user
+    actually committed to each repo come out of it at **zero extra call cost** —
+    which is how long they worked on something, the way job descriptions phrase
+    experience (PLAN.md §10.e item 2).
 
     Returns:
-        ``({full_name: {description, language, stars}}, {full_name: commits})``.
+        ``({full_name: {description, language, stars}}, {full_name: commits},
+        {full_name: [years with commits]})``.
     """
     data = _graphql(
         client,
@@ -376,6 +383,7 @@ def _graphql_contributions(
         }
 
     commits: dict[str, int] = {}
+    active_years: dict[str, set[int]] = {}
     now = datetime.now(timezone.utc)
     created = user.get("createdAt") or ""
     try:
@@ -404,32 +412,37 @@ def _graphql_contributions(
             full_name = (item.get("repository") or {}).get("nameWithOwner")
             if not full_name:
                 continue
-            commits[full_name] = commits.get(full_name, 0) + (
-                (item.get("contributions") or {}).get("totalCount") or 0
-            )
+            count = (item.get("contributions") or {}).get("totalCount") or 0
+            commits[full_name] = commits.get(full_name, 0) + count
+            if count:
+                active_years.setdefault(full_name, set()).add(year)
     logger.debug(
         "github[%s]: GraphQL contributed repos=%d, commit-counted repos=%d",
         username,
         len(repos),
         len(commits),
     )
-    return repos, commits
+    return repos, commits, {name: sorted(y) for name, y in active_years.items()}
 
 
 def _gather_evidence(
     client: httpx.Client, username: str, token: str | None
-) -> tuple[dict[str, dict], dict[str, dict], dict[str, int]]:
+) -> tuple[dict[str, dict], dict[str, dict], dict[str, int], dict[str, list[int]]]:
     """Contribution evidence, gathered once and shared by both consumers.
 
     Returns:
-        ``(merged PRs per repo, GraphQL repo metadata, commit counts per repo)``.
+        ``(merged PRs per repo, GraphQL repo metadata, commit counts per repo,
+        years with commits per repo)``.
     """
     prs = _search_merged_prs(client, username)
     graph_repos: dict[str, dict] = {}
     commits: dict[str, int] = {}
+    commit_years: dict[str, list[int]] = {}
     if token:
-        graph_repos, commits = _graphql_contributions(client, username, token)
-    return prs, graph_repos, commits
+        graph_repos, commits, commit_years = _graphql_contributions(
+            client, username, token
+        )
+    return prs, graph_repos, commits, commit_years
 
 
 def _external_contributions(
@@ -527,8 +540,204 @@ def _rank_org_repos(repos: list[dict], username: str, limit: int) -> list[dict]:
     return selected
 
 
-def _render_repo(client: httpx.Client, repo: dict, full_name: str) -> str:
-    """Render one owned/org repo: metadata + languages + README excerpt."""
+def _format_bytes(count: int) -> str:
+    """Human-readable byte size, deliberately coarse (no false precision)."""
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f} MB"
+    if count >= 1_000:
+        return f"{count // 1_000} KB"
+    return f"{count} bytes"
+
+
+def _plural(count: int, stem: str, singular: str, plural: str) -> str:
+    """``stem + singular`` for one, ``stem + plural`` otherwise."""
+    return stem + (singular if count == 1 else plural)
+
+
+def _iso_date(value: str | None) -> str:
+    """The date half of a GitHub timestamp (``2023-02-11T09:12:00Z``)."""
+    return (value or "").split("T", 1)[0]
+
+
+def _domain_evidence(
+    techs: Sequence[repo_analysis.DeclaredTech], limit: int = 8
+) -> list[str]:
+    """Render implied domains, each followed by the dependencies implying it.
+
+    This is the only inferential line in the block, so it never travels without
+    its evidence: "Agentic AI (langgraph>=0.2, langchain-core>=0.3)" states both
+    the inference and what licenses it.
+    """
+    domains: dict[str, list[str]] = {}
+    for tech in techs:
+        for domain in tech.domains:
+            evidence = domains.setdefault(domain, [])
+            if tech.raw not in evidence and len(evidence) < 4:
+                evidence.append(tech.raw)
+    return [f"{name} ({', '.join(ev)})" for name, ev in list(domains.items())[:limit]]
+
+
+def _first_paragraph(text: str) -> str:
+    """First real prose paragraph of a README, badges and headings skipped."""
+    paragraph: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if paragraph:
+                break
+            continue
+        if (
+            stripped.startswith(("#", ">", "|", "-", "*", "<", "!", "["))
+            or stripped.startswith("```")
+        ):
+            continue
+        paragraph.append(stripped)
+        if sum(len(p) for p in paragraph) > 400:
+            break
+    return " ".join(paragraph)[:400].strip()
+
+
+def _render_analysis(analysis: RepoAnalysis, repo: dict, count_label: str) -> list[str]:
+    """Render the Phase 10 depth block for one repository.
+
+    Wording here is load-bearing and must not be "tidied": *declared*
+    technologies name the manifest they came from, *implied* domains carry the
+    dependencies that implied them, an estimated line count says "approximately
+    … estimated from", and the complexity band says "banded from" the counts
+    printed directly above it. Together they are what keeps the anti-fabrication
+    chain honest once these facts reach the extractor as literal text.
+
+    Every line is omitted when its data is absent — never rendered as "unknown"
+    or "0", which the extractor would read as a fact.
+
+    Args:
+        analysis: The collected analysis.
+        repo: The repo payload, for created/pushed timestamps.
+        count_label: How the user should be referred to in the authorship line.
+
+    Returns:
+        Zero or more rendered lines, in document order.
+    """
+    lines: list[str] = []
+    if analysis.tech:
+        source = ", ".join(analysis.manifest_files) or "the repository's manifests"
+        names = ", ".join(t.name for t in analysis.tech[:16])
+        lines.append(f"Declared technologies (from {source}): {names}")
+        domains = _domain_evidence(analysis.tech)
+        if domains:
+            lines.append(
+                "Domains implied by those declared dependencies: " + ", ".join(domains)
+            )
+    if analysis.unmapped:
+        lines.append(
+            "Other declared dependencies (no known technology mapping): "
+            + ", ".join(analysis.unmapped[:12])
+        )
+
+    if analysis.source_files:
+        breakdown = ", ".join(
+            f"{language} {_format_bytes(byte_count)}"
+            for language, byte_count in sorted(
+                analysis.language_bytes.items(), key=lambda kv: kv[1], reverse=True
+            )[:4]
+        )
+        size = (
+            f"Code size: {_format_bytes(analysis.source_bytes)} across "
+            f"{analysis.source_files:,} {_plural(analysis.source_files, 'source file', '', 's')}"
+        )
+        if breakdown:
+            size += f" ({breakdown})"
+        if analysis.estimated_lines:
+            size += (
+                f"; approximately {analysis.estimated_lines:,} lines, estimated "
+                "from language byte counts"
+            )
+        lines.append(size)
+
+    structure = []
+    if analysis.directories:
+        structure.append(f"{analysis.directories:,} {_plural(analysis.directories, 'director', 'y', 'ies')}")
+    if analysis.max_depth:
+        structure.append(f"maximum path depth {analysis.max_depth}")
+    if structure:
+        line = "Structure: " + ", ".join(structure)
+        if analysis.test_files:
+            line += (
+                f"; {analysis.test_files:,} "
+                f"{_plural(analysis.test_files, 'test file', '', 's')}"
+            )
+        lines.append(line)
+
+    if analysis.practices:
+        lines.append("Engineering practices: " + ", ".join(analysis.practices))
+
+    activity = []
+    if repo.get("created_at"):
+        activity.append(f"created {_iso_date(repo.get('created_at'))}")
+    if repo.get("pushed_at"):
+        activity.append(f"last pushed {_iso_date(repo.get('pushed_at'))}")
+    tail = []
+    if analysis.commit_count:
+        tail.append(
+            f"{analysis.commit_count:,} {_plural(analysis.commit_count, 'commit', '', 's')}"
+        )
+    if analysis.releases:
+        tail.append(
+            f"{analysis.releases:,} {_plural(analysis.releases, 'release', '', 's')}"
+        )
+    if activity or tail:
+        lines.append("Activity: " + "; ".join([", ".join(activity), *tail]).strip("; "))
+
+    if analysis.contributor_count:
+        authorship = (
+            f"{analysis.contributor_count:,} "
+            f"{_plural(analysis.contributor_count, 'contributor', '', 's')}"
+        )
+        phrase = repo_analysis.authorship_phrase(
+            analysis.contributor_count, analysis.commit_count, analysis.user_commit_count
+        )
+        if analysis.user_commit_count is not None and analysis.commit_count:
+            authorship += (
+                f"; {count_label} authored {analysis.user_commit_count:,} of "
+                f"{analysis.commit_count:,} commits"
+            )
+        if phrase:
+            authorship += f" ({phrase})"
+        lines.append("Authorship: " + authorship)
+
+    if analysis.degraded_reason or analysis.commit_count is None:
+        detail = (
+            "banded from the signals available above — "
+            + (analysis.degraded_reason or "commit and contributor counts were not collected")
+            + ", so the band may understate the work"
+        )
+    else:
+        detail = (
+            "banded from the file, language, practice, commit and contributor "
+            "counts listed above"
+        )
+    lines.append(f"Scale and complexity: {analysis.complexity_band} ({detail})")
+    return lines
+
+
+def _render_repo(
+    client: httpx.Client,
+    repo: dict,
+    full_name: str,
+    username: str = "",
+    analyze: bool = False,
+) -> str:
+    """Render one owned/org repo: metadata + languages + depth block + README.
+
+    Args:
+        client: httpx client bound to the GitHub API.
+        repo: The repo payload.
+        full_name: ``owner/name``.
+        username: The ingested user, for the authorship line.
+        analyze: Whether to spend the Phase 10 analysis calls on this repo. The
+            caller gates this on a token being present and on the repo being
+            among the ``GITHUB_MAX_ANALYZED_REPOS`` most recently active.
+    """
     lines = [f"\n### Repository: {full_name}"]
     if repo.get("description"):
         lines.append(f"Description: {repo['description']}")
@@ -539,15 +748,67 @@ def _render_repo(client: httpx.Client, repo: dict, full_name: str) -> str:
         lines.append("Visibility: private (cannot be linked or shown publicly)")
     lines.append(f"Stars: {repo.get('stargazers_count', 0)}")
 
+    language_bytes: dict[str, int] = {}
     lang_resp = client.get(f"/repos/{full_name}/languages")
     if lang_resp.status_code == 200 and lang_resp.json():
-        lines.append("Languages: " + ", ".join(lang_resp.json()))
+        language_bytes = lang_resp.json()
+        lines.append("Languages: " + ", ".join(language_bytes))
+
+    # Free facts from the payload already in hand (PLAN.md §10.e): topics are
+    # hand-curated keywords, and a stale repo must not be tailored as current.
+    topics = [t for t in (repo.get("topics") or []) if t]
+    if topics:
+        lines.append("Topics: " + ", ".join(topics[:12]))
+    if repo.get("archived"):
+        lines.append("Repository status: archived (no longer maintained)")
+    if repo.get("homepage"):
+        lines.append(f"Project homepage: {repo['homepage']}")
+    license_id = (repo.get("license") or {}).get("spdx_id")
+    if license_id and license_id != "NOASSERTION":
+        lines.append(f"License: {license_id}")
+    years = repo.get("_commit_years") or []
+    if years:
+        span = f"{years[0]}" if len(years) == 1 else f"{years[0]}-{years[-1]}"
+        lines.append(
+            f"Contribution window: the user has commits here in {span} "
+            f"({len(years)} calendar year{'s' if len(years) != 1 else ''} with "
+            "commits, from GitHub contribution counts)"
+        )
+
+    analysis = (
+        repo_analysis.analyze_repo(client, full_name, repo, username, language_bytes)
+        if analyze
+        else None
+    )
+    if analysis is not None:
+        lines.extend(_render_analysis(analysis, repo, "the user"))
+    else:
+        # Analysis off, unfunded (no token) or degraded to nothing: the free
+        # dates are still worth having, and they are the only part of the
+        # depth block the payload alone can support.
+        activity = [
+            part
+            for part in (
+                f"created {_iso_date(repo.get('created_at'))}"
+                if repo.get("created_at")
+                else "",
+                f"last pushed {_iso_date(repo.get('pushed_at'))}"
+                if repo.get("pushed_at")
+                else "",
+            )
+            if part
+        ]
+        if activity:
+            lines.append("Activity: " + ", ".join(activity))
 
     readme_resp = client.get(f"/repos/{full_name}/readme")
     if readme_resp.status_code == 200:
         content = readme_resp.json().get("content", "")
         try:
             text = base64.b64decode(content).decode("utf-8", errors="replace")
+            summary = _first_paragraph(text)
+            if summary:
+                lines.append(f"What it does (first paragraph of the README): {summary}")
             # Quoted: READMEs carry their own `##` headings, which would
             # otherwise be read as section boundaries of this document and blur
             # the owned/org/external labelling.
@@ -716,8 +977,11 @@ def fetch_github_profile(
         prs: dict[str, dict] = {}
         graph_repos: dict[str, dict] = {}
         commits: dict[str, int] = {}
+        commit_years: dict[str, list[int]] = {}
         if config.GITHUB_INCLUDE_CONTRIBUTIONS:
-            prs, graph_repos, commits = _gather_evidence(client, username, token)
+            prs, graph_repos, commits, commit_years = _gather_evidence(
+                client, username, token
+            )
         else:
             logger.debug(
                 "github[%s]: GITHUB_INCLUDE_CONTRIBUTIONS off — owned + org only",
@@ -745,6 +1009,40 @@ def fetch_github_profile(
             [_repo_full_name(r, username) for r in contributed],
         )
 
+        # Phase 10 analysis budget. The depth calls are worth ~5 (standard) to
+        # ~7 (deep) requests per repo, which is comfortable against the
+        # authenticated 5,000/hr limit and impossible against the anonymous
+        # 60/hr one — so no token is a hard gate, not a soft preference.
+        analyzed: set[str] = set()
+        if config.GITHUB_ANALYZE_DEPTH != "off":
+            if token:
+                by_activity = sorted(
+                    owned + contributed,
+                    key=lambda r: r.get("pushed_at") or "",
+                    reverse=True,
+                )
+                analyzed = {
+                    _repo_full_name(r, username).lower()
+                    for r in by_activity[: config.GITHUB_MAX_ANALYZED_REPOS]
+                }
+                logger.debug(
+                    "github[%s]: analysing %d/%d repos at depth=%s",
+                    username,
+                    len(analyzed),
+                    len(by_activity),
+                    config.GITHUB_ANALYZE_DEPTH,
+                )
+            else:
+                logger.info(
+                    "github[%s]: no token — repository analysis skipped (the "
+                    "anonymous rate limit of 60 requests/hour cannot fund it)",
+                    username,
+                )
+        for repo in owned + contributed:
+            years = commit_years.get(_repo_full_name(repo, username))
+            if years:
+                repo["_commit_years"] = years
+
         orgs = _fetch_orgs(client, username, is_self) if candidates else []
         # Every candidate is excluded from the external tier, contributed or
         # not: a repo the user was merely invited to is not a contribution.
@@ -766,7 +1064,10 @@ def fetch_github_profile(
             sections.append("\n## Owned repositories")
             sections.append("Repositories owned by the user's personal account.")
             for repo in owned:
-                sections.append(_render_repo(client, repo, _repo_full_name(repo, username)))
+                full = _repo_full_name(repo, username)
+                sections.append(
+                    _render_repo(client, repo, full, username, full.lower() in analyzed)
+                )
 
         for owner, org_repos in by_org.items():
             relation = "member of" if owner in orgs else "collaborator on"
@@ -778,7 +1079,10 @@ def fetch_github_profile(
                 f"{owner}, not to them."
             )
             for repo in org_repos:
-                sections.append(_render_repo(client, repo, _repo_full_name(repo, username)))
+                full = _repo_full_name(repo, username)
+                sections.append(
+                    _render_repo(client, repo, full, username, full.lower() in analyzed)
+                )
 
         if externals:
             sections.append(

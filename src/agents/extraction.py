@@ -49,6 +49,21 @@ class ExtractionResult:
     pruned_text: str | None = None
 
 
+@dataclass
+class _Draw:
+    """One extraction call's result, and what salvaging it cost.
+
+    Attributes:
+        extraction: The extraction this call produced.
+        dropped: Names of top-level fields salvage had to discard, empty when
+            the response came back clean. A non-empty list means the answer is
+            lossy — worth re-asking rather than accepting.
+    """
+
+    extraction: SourceExtraction
+    dropped: list[str] = field(default_factory=list)
+
+
 def extract_one(source: SourceDocument) -> ExtractionResult:
     """Run the extraction LLM on a single source document.
 
@@ -104,10 +119,61 @@ def extract_one(source: SourceDocument) -> ExtractionResult:
 
 
 def _extract_text(source: SourceDocument, raw_text: str) -> SourceExtraction:
+    """Extract `raw_text`, re-issuing the call while the response is unusable.
+
+    Structured output is sampled, so an unusable response is a property of the
+    draw and not of the document: the repo that motivated this retry produced
+    valid tool arguments on 40 of 42 attempts, and was dropped on one bad draw
+    of the two. `EXTRACTION_MAX_ATTEMPTS` bounds the re-issues; only parse and
+    validation failures are retried, because a provider or transport error will
+    not be fixed by asking the same question again.
+
+    A draw that salvage had to *partially* discard (the same provider glitch also
+    arrives as `"skills": "false"`, costing that whole field) is re-asked too —
+    it is a lossy answer, not a failed one, so it is kept as a floor and only
+    returned if no later attempt does better.
+    """
+    partial: _Draw | None = None
+    last: ValidationError | ValueError | None = None
+    for attempt in range(1, config.EXTRACTION_MAX_ATTEMPTS + 1):
+        try:
+            draw = _invoke_extraction(source, raw_text)
+        except (ValidationError, ValueError) as exc:
+            last = exc
+            logger.warning(
+                "extract[%s]: attempt %d/%d produced no usable output: %s",
+                source.id,
+                attempt,
+                config.EXTRACTION_MAX_ATTEMPTS,
+                short_reason(exc),
+            )
+            continue
+        if not draw.dropped:
+            return draw.extraction
+        partial = partial or draw
+        logger.warning(
+            "extract[%s]: attempt %d/%d lost field(s) %s to salvage, re-asking",
+            source.id,
+            attempt,
+            config.EXTRACTION_MAX_ATTEMPTS,
+            ", ".join(draw.dropped),
+        )
+    if partial is not None:
+        logger.warning(
+            "extract[%s]: keeping the partial extraction (field(s) %s lost)",
+            source.id,
+            ", ".join(partial.dropped),
+        )
+        return partial.extraction
+    assert last is not None  # the loop runs at least once (config clamps to >= 1)
+    raise last
+
+
+def _invoke_extraction(source: SourceDocument, raw_text: str) -> _Draw:
     """One extraction call over `raw_text`, presented as `source`."""
-    llm = make_llm(config.EXTRACTION_MODEL).with_structured_output(
-        SourceExtraction, include_raw=True
-    )
+    llm = make_llm(
+        config.EXTRACTION_MODEL, temperature=config.EXTRACTION_TEMPERATURE
+    ).with_structured_output(SourceExtraction, include_raw=True)
     response = llm.invoke(
         [
             (
@@ -270,14 +336,14 @@ def _structured_block(source: SourceDocument) -> str:
     )
 
 
-def _parse_response(response: Any, source_id: str) -> SourceExtraction:
+def _parse_response(response: Any, source_id: str) -> _Draw:
     """Unwrap an `include_raw=True` response, salvaging items if it failed."""
     if isinstance(response, SourceExtraction):  # provider ignored include_raw
-        return response
+        return _Draw(response)
     error = response.get("parsing_error")
     parsed = response.get("parsed")
     if error is None and parsed is not None:
-        return parsed
+        return _Draw(parsed)
     raw = response.get("raw")
     logger.warning(
         "extract[%s]: structured output failed to validate, attempting "
@@ -293,10 +359,13 @@ def _diagnostics(raw: Any) -> str:
     """Why a response was unusable, in terms a log reader can act on.
 
     Both `parsed` and `parsing_error` come back `None` when the model returns a
-    message with no tool call at all — the failure that lost a 50-repo GitHub
-    source and logged only `: None`. The provider metadata is where the actual
-    cause lives (a `max_tokens` finish reason, a refusal in the content), so it
-    is reported rather than the empty error.
+    message with no *parseable* tool call — the failure that lost a 50-repo
+    GitHub source and logged only `: None`. The provider metadata is where the
+    actual cause lives (a `max_tokens` finish reason, a refusal in the content),
+    so it is reported rather than the empty error. `invalid_tool_calls` is
+    reported alongside `tool_calls` because `tool_calls=0` on its own reads as
+    "the model answered nothing" when the truth was "the model answered with
+    JSON that did not parse".
     """
     if raw is None:
         return "no raw response"
@@ -306,6 +375,7 @@ def _diagnostics(raw: Any) -> str:
         content = str(content)
     return (
         f"tool_calls={len(getattr(raw, 'tool_calls', None) or [])}, "
+        f"invalid_tool_calls={_invalid_summary(raw)}, "
         f"finish_reason={metadata.get('finish_reason') or metadata.get('stop_reason')!r}, "
         f"usage={getattr(raw, 'usage_metadata', None)}, "
         f"response_metadata={metadata}, "
@@ -313,12 +383,26 @@ def _diagnostics(raw: Any) -> str:
     )
 
 
-def _salvage(raw: Any, source_id: str, error: Exception | None) -> SourceExtraction:
+def _invalid_summary(raw: Any) -> str:
+    """Count of malformed tool calls, with the first one's parse error."""
+    invalid = getattr(raw, "invalid_tool_calls", None) or []
+    if not invalid:
+        return "0"
+    first = invalid[0] if isinstance(invalid[0], dict) else {}
+    reason = " ".join(str(first.get("error") or "").split())[:200]
+    return f"{len(invalid)} (args={len(first.get('args') or '')} chars, error={reason!r})"
+
+
+def _salvage(raw: Any, source_id: str, error: Exception | None) -> _Draw:
     """Rebuild a `SourceExtraction` field by field from raw tool-call args.
 
     List fields of extraction items are validated one element at a time so a
     single bad entry costs only itself. Anything that cannot be salvaged at
     all re-raises `error`.
+
+    Whole fields that had to be discarded are reported back on the `_Draw` so
+    the caller can re-ask; dropped *items* are not, because item-level salvage
+    is the intended behavior for a single malformed entry among many.
     """
     args = _tool_call_args(raw)
     if args is None:
@@ -331,9 +415,11 @@ def _salvage(raw: Any, source_id: str, error: Exception | None) -> SourceExtract
 
     fields: dict[str, Any] = {}
     attempted = recovered = 0
+    dropped: list[str] = []
     for field, value in args.items():
         if field not in SourceExtraction.model_fields:
             continue
+        value = _decode_nested_json(value)
         item_model = _ITEM_MODELS.get(field)
         if item_model is not None and isinstance(value, list):
             attempted += len(value)
@@ -343,6 +429,7 @@ def _salvage(raw: Any, source_id: str, error: Exception | None) -> SourceExtract
         elif _field_is_valid(field, value):
             fields[field] = value
         else:
+            dropped.append(field)
             logger.warning(
                 "extract[%s]: dropped unparseable field %r", source_id, field
             )
@@ -357,19 +444,103 @@ def _salvage(raw: Any, source_id: str, error: Exception | None) -> SourceExtract
     except ValidationError:
         logger.error("extract[%s]: salvaged fields still do not validate", source_id)
         raise error or ValueError(f"extraction[{source_id}] returned no usable output")
+    if dropped and not _has_content(extraction):
+        # Every content field was dropped, so `attempted` never counted anything
+        # and the checks above pass on an extraction holding nothing but a name.
+        # Returning it counts the source as extracted and loses it silently —
+        # the failure the caller must see, so it can retry or report a skip.
+        logger.error(
+            "extract[%s]: every content field was unparseable (%s), nothing left",
+            source_id,
+            ", ".join(dropped),
+        )
+        raise error or ValueError(f"extraction[{source_id}] returned no usable output")
     logger.warning(
         "extract[%s]: salvaged %d of %d items", source_id, recovered, attempted
     )
-    return extraction
+    return _Draw(extraction, dropped)
+
+
+def _decode_nested_json(value: Any) -> Any:
+    """Decode a field whose list/object value came back as a JSON string.
+
+    Observed from a provider under structured output: `projects` arrived as the
+    string `'[{"name": "playbook", ...}]'` rather than as a list. The strict
+    schema rejects it, and salvage used to drop the whole field.
+    """
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text or text[0] not in "[{":
+        return value
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return value
+
+
+def _has_content(extraction: SourceExtraction) -> bool:
+    """Whether an extraction carries anything beyond identity fields."""
+    return bool(
+        extraction.experiences
+        or extraction.projects
+        or extraction.education
+        or extraction.skills
+        or extraction.certifications
+    )
 
 
 def _tool_call_args(raw: Any) -> dict | None:
-    """Pull the first tool call's arguments off a raw LLM message."""
-    tool_calls = getattr(raw, "tool_calls", None)
-    if not tool_calls:
+    """Pull the first tool call's arguments off a raw LLM message.
+
+    LangChain splits tool calls on one message into two lists: `tool_calls`
+    holds the ones whose arguments parsed as JSON, and `invalid_tool_calls`
+    holds the rest with their arguments still as the raw string the provider
+    sent. Only reading the first list is what dropped a repo whose arguments
+    were complete but carried one extra `}` — so the malformed list is read too,
+    and its string is repaired before being given up on.
+    """
+    tool_calls = getattr(raw, "tool_calls", None) or []
+    if tool_calls:
+        args = tool_calls[0].get("args") if isinstance(tool_calls[0], dict) else None
+        if isinstance(args, dict):
+            return args
+    return _repaired_args(raw)
+
+
+def _repaired_args(raw: Any) -> dict | None:
+    """Recover a JSON object from a malformed tool call's argument string.
+
+    Two repairs, both observed in production: arguments that parse once the
+    trailing garbage after the closing brace is ignored (`Extra data:` — a
+    stray `}`), and arguments preceded by prose. Anything else is left to fail.
+    """
+    for invalid in getattr(raw, "invalid_tool_calls", None) or []:
+        text = invalid.get("args") if isinstance(invalid, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            continue
+        args = _first_json_object(text)
+        if args is not None:
+            logger.warning(
+                "extract: repaired malformed tool-call arguments (%d chars, "
+                "provider error: %s)",
+                len(text),
+                " ".join(str(invalid.get("error") or "").split())[:120],
+            )
+            return args
+    return None
+
+
+def _first_json_object(text: str) -> dict | None:
+    """The first complete JSON object in `text`, ignoring anything after it."""
+    start = text.find("{")
+    if start < 0:
         return None
-    args = tool_calls[0].get("args") if isinstance(tool_calls[0], dict) else None
-    return args if isinstance(args, dict) else None
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _salvage_items(

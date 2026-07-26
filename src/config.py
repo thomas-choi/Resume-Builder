@@ -36,11 +36,45 @@ GITHUB_MAX_CONTRIBUTION_PROBES: int = int(
     os.getenv("GITHUB_MAX_CONTRIBUTION_PROBES", "150")
 )
 GITHUB_MAX_ORG_REPOS: int = int(os.getenv("GITHUB_MAX_ORG_REPOS", "20"))
+# Repository depth analysis (Phase 10): reads each owned/org repo's manifests,
+# tree and activity so the source document carries the *stack* a repo uses, its
+# size and its complexity — not just its languages.
+#   off      — Phase 9 behaviour, no extra calls.
+#   standard — one recursive tree call + up to GITHUB_MAX_MANIFESTS_PER_REPO
+#              blob fetches per repo (≤5 extra calls/repo).
+#   deep     — adds contributors and releases (≤7 extra calls/repo).
+# Analysis is skipped entirely without a token: 25 repos at `deep` is ~175 extra
+# calls, comfortable against the 5,000/hr authenticated limit and impossible
+# against the 60/hr anonymous one.
+GITHUB_ANALYZE_DEPTH: str = os.getenv("GITHUB_ANALYZE_DEPTH", "standard").strip().lower()
+if GITHUB_ANALYZE_DEPTH not in ("off", "standard", "deep"):
+    GITHUB_ANALYZE_DEPTH = "standard"
+# Analysis budget: the N most recently active owned/org repos are analysed, the
+# rest render as they did before Phase 10.
+GITHUB_MAX_ANALYZED_REPOS: int = int(os.getenv("GITHUB_MAX_ANALYZED_REPOS", "25"))
+GITHUB_MAX_MANIFESTS_PER_REPO: int = int(
+    os.getenv("GITHUB_MAX_MANIFESTS_PER_REPO", "4")
+)
+# Line counts: `estimate` derives them from the exact /languages byte counts at
+# zero extra call cost and renders them hedged; `off` omits the figure.
+# (`exact`, a tarball download and real count, is not implemented — see
+# PLAN.md §10.b.)
+GITHUB_LOC_MODE: str = os.getenv("GITHUB_LOC_MODE", "estimate").strip().lower()
+if GITHUB_LOC_MODE not in ("estimate", "off"):
+    GITHUB_LOC_MODE = "estimate"
+
 # A GitHub source is one document holding every repo, which at ~50 repos asks
 # the extractor for more structured output than it reliably returns (observed:
 # a response with no tool call at all, losing the whole source). Repos are
 # extracted this many at a time; smaller = more calls, less truncation risk.
-GITHUB_REPOS_PER_EXTRACTION: int = int(os.getenv("GITHUB_REPOS_PER_EXTRACTION", "10"))
+# Phase 10 adds ~12-18 lines per repo, so the default drops to 6 whenever
+# analysis is on (an explicit env value still wins).
+GITHUB_REPOS_PER_EXTRACTION: int = int(
+    os.getenv(
+        "GITHUB_REPOS_PER_EXTRACTION",
+        "10" if GITHUB_ANALYZE_DEPTH == "off" else "6",
+    )
+)
 
 # LLM provider config (same method as FUND's AgentConfig / get_llm)
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "anthropic")
@@ -62,6 +96,39 @@ VALIDATION_MODEL: str = os.getenv("VALIDATION_MODEL", "claude-sonnet-5")
 # The cover letter reuses the tailoring tier unless overridden — it is the same
 # "re-frame profile facts for one posting" task, under the same no-fabrication rules.
 COVER_LETTER_MODEL: str = os.getenv("COVER_LETTER_MODEL", TAILORING_MODEL)
+
+
+def _stage_temperature(name: str, default: float | None = None) -> float | None:
+    """Per-stage sampling temperature, falling back to the global setting.
+
+    The stages want different things from the same provider: extraction and
+    validation are transcription tasks where sampling variance shows up as
+    malformed tool calls and dropped sources, while the tailoring and cover
+    letter stages are writing tasks that benefit from some. One global
+    `LLM_TEMPERATURE` cannot serve both, so each stage takes an override and
+    only falls back to the global value when its own is unset.
+    """
+    raw = os.getenv(name)
+    if raw:
+        return float(raw)
+    return default if default is not None else LLM_TEMPERATURE
+
+
+EXTRACTION_TEMPERATURE: float | None = _stage_temperature("EXTRACTION_TEMPERATURE")
+SYNTHESIS_TEMPERATURE: float | None = _stage_temperature("SYNTHESIS_TEMPERATURE")
+TAILORING_TEMPERATURE: float | None = _stage_temperature("TAILORING_TEMPERATURE")
+VALIDATION_TEMPERATURE: float | None = _stage_temperature("VALIDATION_TEMPERATURE")
+# Same reasoning as COVER_LETTER_MODEL: the cover letter is the tailoring task.
+COVER_LETTER_TEMPERATURE: float | None = _stage_temperature(
+    "COVER_LETTER_TEMPERATURE", TAILORING_TEMPERATURE
+)
+
+# Structured extraction is sampled output: a provider intermittently returns a
+# tool call whose arguments are not valid JSON, or whose nested lists come back
+# JSON-encoded as strings. Salvage repairs what it can (see
+# `src.agents.extraction`); this is how many times the call itself is re-issued
+# before the source (or, for GitHub, the repo) is reported as skipped.
+EXTRACTION_MAX_ATTEMPTS: int = max(1, int(os.getenv("EXTRACTION_MAX_ATTEMPTS", "3")))
 
 DATA_DIR: Path = Path(os.getenv("DATA_DIR", "./data"))
 
@@ -86,6 +153,9 @@ LIBREOFFICE_TIMEOUT_S: int = int(os.getenv("LIBREOFFICE_TIMEOUT_S", "120"))
 # REVIEW_AGENT_ENABLED=false to pause for review without spending an LLM call
 # (the flags themselves, not the brief, are what gate rendering).
 REVIEW_MODEL: str = os.getenv("REVIEW_MODEL", VALIDATION_MODEL)
+REVIEW_TEMPERATURE: float | None = _stage_temperature(
+    "REVIEW_TEMPERATURE", VALIDATION_TEMPERATURE
+)
 REVIEW_AGENT_ENABLED: bool = os.getenv(
     "REVIEW_AGENT_ENABLED", "true"
 ).strip().lower() in ("1", "true", "yes", "on")

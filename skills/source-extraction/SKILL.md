@@ -25,6 +25,32 @@ contribution it is (e.g. "contributed N merged pull requests to <project>",
 with the listed PR titles as the achievement), and never describe the project
 itself as the person's own work, no matter how prominent the project is.
 
+## Declared technologies, scale and complexity (GitHub)
+
+A GitHub repository section may carry lines describing what the repository
+declares, how big it is and how complex it is. Each line states where its
+content came from, and that wording decides what you may do with it:
+
+- **"Declared technologies (from `<file>`)"** and **"Other declared
+  dependencies"** are literal facts: those names appear in the repository's own
+  manifest files. Extract them as skills and as `Project.technologies`, exactly
+  as named.
+- **"Domains implied by those declared dependencies"** is an inference the
+  document has made for you, and it prints the dependencies it rests on in
+  parentheses. You may extract such a domain **only together with those
+  dependencies** — as "Agentic AI (langgraph, langchain)" inside a project
+  description, never as a bare skill on its own, and never for a domain whose
+  dependencies you did not also keep.
+- **Estimated, approximate or banded figures** — "approximately N lines,
+  estimated from…", "Scale and complexity: substantial (banded from…)" — may be
+  restated only with their hedge intact. Drop the figure rather than promote
+  "approximately 13,000 lines" to "13,000 lines" or "substantial (banded from
+  the counts listed above)" to "a large-scale system".
+- **Authorship and contribution lines** ("the user authored 1,102 of 1,204
+  commits (primary author)", "3 calendar years with commits") are counted facts
+  and bound how strongly a project may be claimed: "sole author" and "primary
+  author" support leading it, "contributor" does not.
+
 ## Structured exports (LinkedIn and similar)
 
 Some sources arrive as an official data export the person downloaded

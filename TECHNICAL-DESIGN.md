@@ -198,6 +198,15 @@ The fix is to stop asking for all of it at once:
    Duplicates across batches are left to synthesis, which already dedupes.
    Raising only when *every* repo fails preserves the Phase 1.e rule that a
    silently empty profile is worse than an error.
+4. **Re-ask before blaming the document (Phase 5.d).** Structured output is
+   *sampled*, so an unusable response is a property of the draw, not of the
+   repo: `thomas-choi/myFinData` answered correctly on 40 of 42 measured
+   attempts and was reported as skipped on one of the two bad draws. Each
+   extraction call is therefore re-issued up to `EXTRACTION_MAX_ATTEMPTS` times
+   before a source (or repo) is declared skipped, and only on parse/validation
+   failures — a provider or transport error is not fixed by re-asking. A draw
+   that salvage had to strip a whole *field* from is also re-asked, and kept as
+   a floor so a later attempt can only improve on it.
 
 **Synthesis is deliberately out of scope.** It still funnels every project
 through one LLM call that must re-emit them all — the same output-size fragility
@@ -221,6 +230,165 @@ success is what made this bug expensive to find, so the reporting is part of the
 fix rather than a nicety. Correspondingly, a response with no tool call now logs
 `finish_reason`, usage and a content preview — the old code logged the empty
 `parsing_error` as literally `: None`.
+
+### Declared-technology parsing (`src/tools/tech_manifest.py`, Phase 10.a, 2026-07-25)
+
+GitHub's `/languages` endpoint reports *languages*, never *stacks*: a LangGraph
+agent service and a Django CMS are both "Python, 100%". The stack a repository
+really uses is declared literally, in files the repository already contains, so
+Phase 10 reads those manifests. `tech_manifest.py` is the **pure, offline half**
+of that work and is deliberately its own module: it takes file *contents* as
+strings and returns structured results, with no network access and no `httpx`
+import, so every parser is testable from a fixture string. The networked half
+(the recursive tree call, blob fetches and the deterministic complexity band)
+lands separately in `src/tools/repo_analysis.py` (Phase 10.b) and nothing calls
+this module yet.
+
+```mermaid
+flowchart LR
+    T["git tree (10.b)"] -->|is_manifest(path)| B["blob fetch (10.b)"]
+    B -->|filename + content| P["parse_manifest()"]
+    P --> A{"alias table"}
+    A -->|hit| M["DeclaredTech(name, raw, category, domains)"]
+    A -->|miss| U["DeclaredTech(category=UNKNOWN, name=normalised token)"]
+    M --> S["split_declared()"]
+    U --> S
+    S --> R["Declared technologies / Other declared dependencies (10.c)"]
+```
+
+The public surface is four names: `DeclaredTech` (frozen dataclass:
+`name`, `raw`, `category`, `source_file`, `domains`), `parse_manifest(filename,
+content)`, `manifest_filenames()` / `is_manifest(path)` — what the tree walk
+looks for, the latter also covering the pattern families `requirements*.txt`,
+`docker-compose*.y*ml` and `.github/workflows/*.y*ml` — and `split_declared`,
+which partitions results into recognised technologies and unmapped tokens for
+rendering. Parsers cover Python (`requirements*.txt`, `pyproject.toml` in both
+PEP 621 and poetry layouts, `setup.py`, `Pipfile`, `environment.yml`), JS/TS
+(`package.json`), C/C++ (`CMakeLists.txt`, `Makefile`, `conanfile.txt`,
+`vcpkg.json`), JVM (`pom.xml`, `build.gradle[.kts]`), Go/Rust/Ruby/PHP, and the
+runtime files `Dockerfile`, compose and CI workflows.
+
+Four decisions carry the design:
+
+1. **Nothing raises.** `parse_manifest` catches everything a parser can throw,
+   logs at DEBUG and returns `[]`. Someone's broken `pyproject.toml` must not
+   fail their ingest, and half a manifest is worth more than an exception.
+2. **An unmapped dependency is kept, never dropped.** It comes back with
+   `category == "unknown"` and its normalised name, so a niche but JD-relevant
+   library still reaches the extractor as a literal declared fact (Phase 10.c
+   renders these as "Other declared dependencies").
+3. **`raw` travels with every result.** `domains` is the only inferential
+   output of this module, and the governing rule of Phase 10 is that a derived
+   value is rendered only with the evidence that produced it — so the token as
+   declared (`"langgraph>=0.2"`) is carried beside the canonical name.
+4. **TOML is scanned, not parsed.** `tomllib` is 3.11-only while the project's
+   venv is 3.10, and four dependency tables do not justify a new dependency, so
+   a ~40-line scanner reads section headers and `key = value` entries with
+   multi-line values joined. Anything it cannot make sense of yields no
+   entries — which is the required best-effort behaviour regardless.
+
+The alias table is module-level plain data, alphabetised, one line per entry
+(`normalised key -> (display name, category, domains)`), matched on the
+normalised dependency name with explicit `*` prefix wildcards only and longest
+prefix winning. `category` reuses the `Skill.kind` vocabulary from
+`src/models/schemas.py` (`language|framework|domain|tool`) plus `unknown`, which
+is why Phase 10 needs no schema change: the list maps straight onto
+`Project.technologies` and `Skill`. The table is the part expected to grow, so
+it is kept boring and data-shaped rather than clever.
+
+### Repository depth: scale, complexity and rendering (Phase 10.b-10.g, 2026-07-25)
+
+`repo_analysis.py` is the networked half: it fetches what `tech_manifest.py`
+parses, and counts what `/languages` cannot say.
+
+```mermaid
+flowchart TD
+    R["_render_repo (github_client)"] -->|owned/org repo, token present,
+        within GITHUB_MAX_ANALYZED_REPOS| A["analyze_repo()"]
+    A --> T["1x GET /git/trees/{branch}?recursive=1"]
+    T --> C["counts: source files, bytes,
+        dirs, depth, tests, practices"]
+    T --> M["manifest paths + blob SHAs"]
+    M -->|<= GITHUB_MAX_MANIFESTS_PER_REPO| B["GET /git/blobs/{sha}"]
+    B --> P["parse_manifest() -> DeclaredTech"]
+    A -->|depth=deep only| D["GET /contributors, GET /releases"]
+    C --> S["complexity_band(): 5 signals -> 0-13 -> band"]
+    D --> S
+    S --> O["rendered block, every line with its evidence"]
+    P --> O
+    O --> X["source document -> Phase 9 review -> extractor"]
+```
+
+**One tree call is the primitive.** A single recursive tree request returns
+every path with per-blob sizes and SHAs, which is where the manifest list, the
+source/test/directory/depth counts and the practice signals all come from.
+Blobs are then fetched only for files known to exist, ranked language manifest →
+Dockerfile → compose → CI workflow and capped at
+`GITHUB_MAX_MANIFESTS_PER_REPO`. Probing `/contents/{path}` per candidate would
+cost a call per guess and return less.
+
+**Counting rules are fixed so numbers mean something.** Source files are those
+whose extension is in `SOURCE_EXTENSIONS`, excluding `node_modules/`, `vendor/`,
+`third_party/`, `dist/`, `build/`, `.venv/`, `site-packages/` and `*.min.*` —
+vendored code would otherwise inflate every size claim the extractor is allowed
+to make. Line counts are **estimated** from the exact `/languages` bytes via
+per-language divisors (data languages excluded, notebooks especially — their
+base64 outputs inflate the figure by an order of magnitude) and rounded to two
+significant figures. Kubernetes is inferred from path convention rather than
+from a `kind:` key, because the tree gives paths, not contents.
+
+**The complexity band is deterministic Python, never a model's opinion.** Five
+counted signals (source files, languages ≥5% share, distinct practices, commits,
+contributors) score 0-3 each into 0-13, banded `small` / `moderate` /
+`substantial` / `large`. A signal that could not be collected scores 0 and the
+rendered line says so, so a rate-limited or `standard`-depth run under-bands
+rather than silently asserting "small" as a confident finding. The band exists
+so tailoring can compare repos at a glance; the counts are rendered directly
+above it so anything written from it stays citable.
+
+**Rendering (§10.c) sits between the `Languages:` line and the README excerpt**,
+which keeps `split_repo_sections` / `render_repo_document` tiling the document
+exactly — their round-trip property is what the Phase 9 staging editor depends
+on. Wording is load-bearing and must not be tidied: "**Declared** technologies
+(from *<file>*)" says it came from a manifest rather than from reading the code;
+"**Domains implied by those declared dependencies**" is the one inferential line
+and prints the declarations in parentheses; "**approximately** … **estimated
+from** language byte counts"; "**banded from** the counts listed above". Every
+line is omitted when its data is absent — never rendered as "unknown" or "0",
+which the extractor would read as a fact. `skills/source-extraction/SKILL.md`
+gains the matching rules: declared dependencies are literal facts, an implied
+domain may be extracted only together with the dependencies beside it, and a
+hedged figure may be restated only with its hedge.
+
+**Ownership tiers are unchanged.** `_render_external` gains nothing: for a repo
+the user does not own, the project is someone else's and the evidence is the
+merged PRs already listed. The authorship line reinforces the org tier rather
+than diluting it — a user with 40 of 3,000 commits renders as exactly that, and
+`authorship_phrase()` maps the share to `sole author` / `primary author` /
+`major contributor` / `contributor`, the words that decide whether tailoring may
+write "led".
+
+**Cheap extras (§10.e), all zero- or near-zero-cost** because the payload is
+already in hand: `topics` (hand-curated keywords, zero calls), `homepage`,
+`license.spdx_id`, `archived` + `pushed_at` (so a dead 2019 repo is not tailored
+as current work), the first README paragraph labelled "What it does" (the
+problem domain no dependency list conveys), and a contribution window in
+calendar years — which comes free because `_graphql_contributions` already loops
+per year for commit counts and simply records which years had any. Deliberately
+**not** done: per-file source analysis, cyclomatic complexity, PR-review
+activity, code-quality scores — high call cost, low marginal signal, and several
+need the full source.
+
+**Budget and gating (§10.f/§10.g).** `standard` adds ≤5 calls per repo, `deep`
+≤7, so the default 25 analysed repos cost ~125-175 extra calls: fine against the
+authenticated 5,000/hr limit, impossible against the anonymous 60/hr one.
+**Analysis is therefore skipped entirely when no token is available** — a hard
+gate, logged once at INFO, not a soft preference. Because each repo's section
+grows by ~12-18 lines and large GitHub documents have already broken structured
+output once (the Phase 5.c note), `GITHUB_REPOS_PER_EXTRACTION` defaults to 6
+instead of 10 whenever analysis is on. The Phase 9 staging editor remains the
+safety valve: the enriched document is shown for review before extraction spends
+a token on it.
 
 ### Per-request GitHub token (Phase 5.a, 2026-07-21)
 
@@ -403,6 +571,26 @@ so resilience at the source level cannot save individual repos. Two tiers:
    the pydantic message). If salvage recovers nothing usable — no tool call,
    unparseable args, or every item rejected — the original error is **re-raised**:
    a silently empty profile is worse than a 500.
+
+   Salvage reads **both** LangChain tool-call lists (Phase 5.d). A tool call
+   whose argument string does not parse as JSON is filed under
+   `raw.invalid_tool_calls` and is *absent* from `raw.tool_calls`, so reading
+   only the parsed list discarded a complete answer that carried one extra `}`
+   (`json.JSONDecodeError: Extra data`). Malformed argument strings are now
+   repaired with `JSONDecoder().raw_decode`, which takes the first complete
+   object and ignores whatever follows. A second glitch from the same provider
+   family — nested lists arriving JSON-*encoded* as strings, e.g.
+   `projects='[{"name": "playbook", …}]'` — is decoded per field before
+   validation, and a field of the degenerate form `"skills": "false"` is
+   dropped, reported on the draw, and re-asked (§3, "Batched per-repo GitHub extraction", step 4).
+
+   **Dropping every content field is a failure, not an empty result.** When all
+   of `experiences`/`projects`/`skills`/`education`/`certifications` are
+   discarded, the item counters never increment, so the "recovered nothing"
+   check above passes on an extraction holding only a name. Returning it counted
+   the source as extracted and lost it with no error anywhere — the failure mode
+   that silently dropped `thomas-choi/playbook`. Salvage now raises in that case,
+   which routes it into the retry and, if it persists, into the reported skips.
 2. **Source-level net** (`extract_source`, coarse last resort). A hard failure
    on one source (provider error, no parseable response at all) is logged and
    skipped so the surviving sources still produce a profile; if *every* source
@@ -1107,6 +1295,32 @@ CV that renders is the one that was reviewed.
 | Validation cross-check | `VALIDATION_MODEL` | `claude-sonnet-5` (override to `claude-opus-4-8` for max precision) |
 | Review brief (Phase 4) | `REVIEW_MODEL` | `VALIDATION_MODEL` (it explains that gate's findings) |
 
+### Temperature tiering (Phase 5.d, 2026-07-26)
+
+Temperature is tiered per stage for the same reason models are: the stages want
+different things from the same provider. Extraction and validation are
+*transcription* tasks — sampling variance there shows up as malformed tool calls
+and skipped sources, the failure documented in §3, "Batched per-repo GitHub extraction" — while tailoring and the
+cover letter are *writing* tasks that some variance helps. A single global
+`LLM_TEMPERATURE` cannot serve both, so each stage takes an override and falls
+back to the global value only when its own is unset:
+
+| Stage | Env var | Default |
+|---|---|---|
+| Extraction | `EXTRACTION_TEMPERATURE` | `LLM_TEMPERATURE` |
+| Synthesis | `SYNTHESIS_TEMPERATURE` | `LLM_TEMPERATURE` |
+| Job analysis + tailoring | `TAILORING_TEMPERATURE` | `LLM_TEMPERATURE` |
+| Cover letter | `COVER_LETTER_TEMPERATURE` | `TAILORING_TEMPERATURE` |
+| Validation cross-check | `VALIDATION_TEMPERATURE` | `LLM_TEMPERATURE` |
+| Review brief | `REVIEW_TEMPERATURE` | `VALIDATION_TEMPERATURE` |
+
+`make_llm(model, max_tokens=None, temperature=None)` sends the resolved value
+only when it is not `None`, so an all-unset configuration behaves exactly as it
+did before this phase — current Claude models still receive no sampling
+parameters. The knob is deliberately independent of the resilience work above:
+retries and salvage repair are what make a run correct, and lowering extraction
+temperature only makes bad draws rarer.
+
 Every LLM node uses `make_llm(...).with_structured_output(<PydanticModel>)`
 via the single factory `src/agents/llm.py:make_llm` — no free-form JSON
 parsing anywhere. The one exception is the Phase 4 review agent, which binds
@@ -1114,10 +1328,10 @@ tools instead of a structured schema (it writes prose, and chooses which skill
 to load), but still goes through `make_llm`. The factory follows the same method as FUND's
 `AgentBase.get_llm()` (provider switch + lazy imports, configured via
 `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`,
-`LLM_BASE_URL`, `LLM_STREAM_TIMEOUT_S`), defaulting to `anthropic`; `model`
-and `max_tokens` remain per-call arguments because models are tiered per
-pipeline stage. Temperature is only passed when explicitly configured, since
-current Claude models reject non-default sampling parameters.
+`LLM_BASE_URL`, `LLM_STREAM_TIMEOUT_S`), defaulting to `anthropic`; `model`,
+`max_tokens` and `temperature` remain per-call arguments because all three are
+tiered per pipeline stage. Temperature is only passed when explicitly
+configured, since current Claude models reject non-default sampling parameters.
 
 ### Agent skills (`SKILL.md`, Phase 1.b, 2026-07-20)
 

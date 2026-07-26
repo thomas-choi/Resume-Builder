@@ -40,7 +40,9 @@ def build_raw_source_map(profile: CareerProfile) -> dict[str, str]:
 
 def synthesize(extractions: list[SourceExtraction]) -> CareerProfile:
     """Merge per-source extractions into one canonical CareerProfile."""
-    llm = make_llm(config.SYNTHESIS_MODEL).with_structured_output(CareerProfile)
+    llm = make_llm(
+        config.SYNTHESIS_MODEL, temperature=config.SYNTHESIS_TEMPERATURE
+    ).with_structured_output(CareerProfile)
     extractions_json = json.dumps(
         [e.model_dump() for e in extractions], indent=2, ensure_ascii=False
     )

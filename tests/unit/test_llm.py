@@ -31,6 +31,22 @@ def test_temperature_omitted_unless_set(monkeypatch):
     assert llm.make_llm("claude-sonnet-5").temperature == 0.3
 
 
+def test_per_stage_temperature_overrides_the_global(monkeypatch):
+    """A stage passes its own temperature; the global is only the fallback.
+
+    Extraction and validation transcribe facts, tailoring writes prose — one
+    global value cannot serve both, so `make_llm` takes the caller's.
+    """
+    monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(config, "LLM_TEMPERATURE", 0.9)
+
+    assert llm.make_llm("claude-sonnet-5", temperature=0.1).temperature == 0.1
+    assert llm.make_llm("claude-sonnet-5", temperature=0.0).temperature == 0.0
+    # Unset falls back to the global, preserving the pre-tiering behavior.
+    assert llm.make_llm("claude-sonnet-5").temperature == 0.9
+
+
 def test_deepseek_disables_thinking(monkeypatch):
     pytest.importorskip("langchain_deepseek")
     monkeypatch.setattr(config, "LLM_PROVIDER", "deepseek")

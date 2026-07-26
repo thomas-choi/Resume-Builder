@@ -914,6 +914,51 @@ per-stage temperature knob in this phase.
   skipped-repo reporting.
 - `HISTORY.md` — one entry per change, newest first.
 
+### 5.d — The skipped repo was a bad *draw*, not a bad repo — **implemented 2026-07-26**
+
+**Reported (2026-07-26):** building profile `full-content-1` showed `Skipped 1 —
+thomas-choi/myFinData — extraction[github:thomas-choi] returned no usable
+output`. Phase 5.c did its job — 55 of 56 repos landed and the loss was named —
+but the diagnosis was wrong: nothing was wrong with that repository.
+
+**Measured, not assumed.** Re-issuing that repo's own single-repo document
+against the configured `deepseek-v4-flash` returned valid tool arguments on **40
+of 42 attempts**. The two failures carried a *complete* payload with one extra
+`}` (`JSONDecodeError: Extra data`). LangChain files such a call under
+`raw.invalid_tool_calls` and leaves `raw.tool_calls` empty, and `_tool_call_args`
+read only the latter — so a 99%-intact answer was thrown away, and with one
+attempt per repo there was no second draw.
+
+The same run also lost `thomas-choi/playbook` **silently**: its list fields came
+back JSON-encoded as strings (`projects='[{"name": "playbook", …}]'`), salvage
+dropped every field, `attempted` stayed 0 so the "recovered nothing" guard never
+fired, and an extraction holding only a name was returned as a success. It is
+absent from the 36 projects in `full-content-1` and absent from `source_errors` —
+exactly the indistinguishability Phase 5.c set out to remove, one layer lower.
+
+1. **Read both LangChain lists** and repair a malformed argument string with
+   `json.JSONDecoder().raw_decode` (first complete object wins, trailing junk
+   ignored).
+2. **Decode JSON-encoded list fields** before validation.
+3. **Never return a silently empty extraction** — dropping every content field
+   raises, so it reaches the retry and then the reported skips.
+4. **Re-ask up to `EXTRACTION_MAX_ATTEMPTS` (3)**, on parse/validation failures
+   only. A draw that lost whole fields is also re-asked, kept as a floor.
+5. **Say what actually happened** in the log: `invalid_tool_calls=N (args=…
+   chars, error=…)` beside `tool_calls=N`.
+
+**This reverses the Phase 5.c deferral above:** temperature is now tiered per
+stage (`EXTRACTION_TEMPERATURE`, `SYNTHESIS_TEMPERATURE`, `TAILORING_TEMPERATURE`,
+`VALIDATION_TEMPERATURE`, `COVER_LETTER_TEMPERATURE`, `REVIEW_TEMPERATURE`, each
+falling back to `LLM_TEMPERATURE`), because one global value cannot serve
+transcription and writing at once. The knob only makes bad draws rarer — items
+1-5 are what make a run correct — and **the user's `.env` values are still not
+changed by this phase**, as decided in 5.c.
+
+Verified live after the fix: 15/15 single-repo extractions of `myFinData` clean
+(3 repairs and 1 re-ask absorbed en route), and a full 56-repo run produced 56
+projects / 252 skills with `errors=[]`, both `myFinData` and `playbook` present.
+
 ---
 
 ## Phase 6 — UI state lifecycle and profile visibility (findings from the Phase 5 UI run) — **planned**
@@ -1905,6 +1950,463 @@ text, `github.raw.json` still holds the full as-fetched document, and
 with **Discard** and confirm the previously saved text survives and no `PUT` is
 issued (network tab). Confirm the token appears in no log line and in no file
 under `data/`.
+
+---
+
+## Phase 10 — Repository depth: declared technologies, scale and complexity — **implemented 2026-07-25**
+
+### Goal
+
+A GitHub repository today renders as description + primary language +
+`/languages` keys + stars + a README excerpt (`_render_repo` in
+`src/tools/github_client.py`). That is enough to *name* a project and nowhere
+near enough to *match it against a job description*. Three classes of fact are
+missing, and all three are the ones a JD is actually written in:
+
+1. **The technologies the repo really uses.** GitHub's `/languages` reports
+   *languages* (Python, C++), never *stacks*. A LangGraph agent service and a
+   Django CMS are both "Python, 100%". The stack is declared, literally, in
+   files the repo already contains — `requirements.txt`, `pyproject.toml`,
+   `package.json`, `pom.xml`, `go.mod`, `CMakeLists.txt`, `Makefile` — and a JD
+   asking for "LangChain", "agentic", "FastAPI" or "deep learning" can only be
+   matched from those.
+2. **Size.** "Built a service" reads very differently from "built a 40-file
+   prototype" and from "built a 200k-line platform", and nothing in the current
+   document distinguishes them.
+3. **Complexity.** Multi-language, containerised, CI-gated, multi-contributor,
+   long-lived work is the evidence behind every "production experience" and
+   "large-scale systems" line in a senior JD.
+
+Phase 10 collects these three, plus a short list of cheap high-value extras
+(§10.e), and renders them as *labelled facts with their evidence attached* so
+the anti-fabrication chain stays honest.
+
+### Why this belongs in the source document, not in the tailoring prompt
+
+Everything downstream is text: `skills/source-extraction/SKILL.md` instructs the
+extractor to take only what is **literally present** in the document. So a fact
+that is not written into `raw_text` cannot reach `CareerProfile`, and therefore
+cannot reach the tailored CV — no prompt change can recover it. Conversely,
+anything written into `raw_text` *becomes* a fact to the extractor. This cuts
+both ways and drives the central rule of this phase:
+
+> **Every derived or estimated value is rendered with the evidence that produced
+> it and with its uncertainty stated in the line itself.** A domain label never
+> appears without the dependencies that implied it; an estimated line count
+> never appears without the word "estimated".
+
+Without that rule the phase would manufacture exactly the confident-but-unfounded
+claims the validation gate exists to catch.
+
+### Why it lands after Phase 9
+
+Phase 9 stages the assembled GitHub document for human review *before* the
+extraction LLM reads it. The enriched document is bigger and more inferential
+than today's, so having a human able to trim it before spending extraction
+tokens is a precondition, not a nice-to-have.
+
+### Decisions
+
+- **One recursive tree call is the primitive.**
+  `GET /repos/{full}/git/trees/{default_branch}?recursive=1` returns, in a
+  *single* request, every path in the repo with per-blob byte sizes and blob
+  SHAs. From that one response come: which manifest files exist (so blobs are
+  fetched only for files that are actually there), the source-file count, total
+  bytes, directory count, maximum path depth, test-file count, and the presence
+  of CI / container / IaC / build files. Any alternative (probing
+  `/contents/{path}` per candidate manifest) costs one call per guess and
+  returns less.
+- **Analysis is for owned and organization repos only — never the external
+  tier.** A stack profile describes *the project*; for a repo the user does not
+  own, the project is someone else's and the user's contribution is the N merged
+  PRs already rendered. Adding a tech profile there would hand the extractor
+  material to mis-attribute, which is the failure mode Phase 1.f/1.g exists to
+  prevent. `_render_external` is untouched by this phase.
+- **Line counts are estimates by default, and say so.** Exact LOC requires the
+  source. The default derives an estimate from the exact `/languages` byte
+  counts (already fetched, zero extra calls) using a per-language
+  bytes-per-line divisor, and the rendered line carries the word "estimated".
+  An opt-in `GITHUB_LOC_MODE=exact` downloads the tarball and counts for real.
+  **As built:** `GITHUB_LOC_MODE` accepts `estimate` (default) and `off` only —
+  the `exact` tarball mode is *not implemented* and falls back to `estimate`,
+  since a bandwidth-heavy download per repo buys precision the rendered line is
+  deliberately hedged against anyway. Revisit only if a real run shows the
+  estimate misleading.
+- **Complexity is a deterministic band computed in Python, never an LLM
+  judgement, and always rendered above its evidence.** The band exists so the
+  tailoring model can compare repos at a glance; the evidence list exists so
+  every claim it then writes is citable. A band alone would be an opinion the
+  extractor could not source.
+- **No schema change in this phase.** The declared-technology list maps
+  straight onto the existing `Project.technologies` and `Skill`
+  (`language|framework|domain|tool`) fields in `src/models/schemas.py`; scale
+  and complexity ride in prose the extractor folds into `Project.description`.
+  Structured `Project.scale` / `Project.complexity` fields were considered and
+  **deferred**: they would ripple into synthesis, tailoring, the docx renderer
+  and the profile-editor UI, and it is not yet known whether the tailoring model
+  uses the information at all. Revisit only after a real run shows it does
+  (recorded as 10.h below).
+- **Degrade, never fail.** Every new call follows the existing
+  `_keep_contributed` discipline: a 403/429 sets a `degraded` flag, logs a
+  WARNING, and the repo falls back to today's rendering. A `truncated: true`
+  tree (very large repos) does the same for that repo. GitHub ingestion must
+  never fail because the enrichment failed.
+
+### 10.a — `src/tools/tech_manifest.py` — pure, offline, fully unit-testable — **implemented 2026-07-25**
+
+New module. **No network, no httpx import** — it takes file *contents* as
+strings and returns structured results, so every parser is testable from a
+fixture string.
+
+```python
+@dataclass(frozen=True)
+class DeclaredTech:
+    name: str          # canonical display name, e.g. "LangGraph"
+    raw: str           # the dependency token as declared, e.g. "langgraph>=0.2"
+    category: str      # "language" | "framework" | "domain" | "tool"
+    source_file: str   # e.g. "requirements.txt"
+    domains: tuple[str, ...] = ()   # e.g. ("Agentic AI", "LLM applications")
+
+def parse_manifest(filename: str, content: str) -> list[DeclaredTech]: ...
+def manifest_filenames() -> frozenset[str]:  # what 10.b looks for in the tree
+```
+
+As built, three additions to that surface:
+`is_manifest(path)` — the matcher 10.b should actually call, since the
+pattern families (`requirements*.txt`, `docker-compose*.y*ml`,
+`.github/workflows/*.y*ml`) are paths, not fixed basenames;
+`split_declared(techs) -> (mapped, unmapped)`, which partitions results for the
+two rendering lines in §10.c; and `UNKNOWN` as the `category` of a dependency
+with no alias-table entry. TOML is read by a small section scanner rather than
+`tomllib` — that module is 3.11-only and the project venv is 3.10, and four
+dependency tables do not justify a new runtime dependency.
+
+Parsers, keyed by basename (and by `.github/workflows/*.yml` glob):
+
+| Ecosystem | Files | Extraction |
+|---|---|---|
+| Python | `requirements*.txt`, `pyproject.toml`, `setup.py`, `Pipfile`, `environment.yml` | requirement lines with extras/markers/version pins stripped; PEP 621 `[project.dependencies]` + `[project.optional-dependencies]`; poetry `[tool.poetry.dependencies]`; regex over `install_requires=[...]`; conda `dependencies:` |
+| JS/TS | `package.json` | `dependencies` + `devDependencies` keys |
+| C/C++ | `CMakeLists.txt`, `Makefile`, `conanfile.txt`, `vcpkg.json` | `find_package(X …)`, `target_link_libraries(… X …)`; `-lfoo`, `-I/path/foo`, `pkg-config --libs foo`; conan/vcpkg requires lists |
+| JVM | `pom.xml`, `build.gradle`, `build.gradle.kts` | `<artifactId>`; `implementation "group:artifact:ver"` |
+| Go / Rust / Ruby / PHP | `go.mod`, `Cargo.toml`, `Gemfile`, `composer.json` | `require` blocks, `[dependencies]`, `gem "x"`, `require` object |
+| Runtime / infra | `Dockerfile`, `docker-compose.yml`, `.github/workflows/*.yml` | `FROM` base images; compose service `image:` values (postgres, redis, kafka, elasticsearch); workflow `uses:` actions and deploy targets |
+
+Parsing is best effort and **must not raise**: a malformed TOML/XML/JSON file
+returns `[]` with a DEBUG log. A manifest that half-parses is better than an
+ingest that dies on someone's broken `pyproject.toml`.
+
+**The alias table** (module-level dict, the part that is expected to grow —
+keep it as plain data, alphabetised, one line per entry):
+
+```
+langchain, langchain-*   -> LangChain      [framework]  domains: Agentic AI, LLM applications
+langgraph                -> LangGraph      [framework]  domains: Agentic AI, LLM applications
+anthropic                -> Claude API     [framework]  domains: LLM applications
+openai                   -> OpenAI API     [framework]  domains: LLM applications
+torch, pytorch-*         -> PyTorch        [framework]  domains: Deep Learning
+tensorflow, keras        -> TensorFlow     [framework]  domains: Deep Learning
+transformers             -> Hugging Face Transformers [framework] domains: Deep Learning, NLP
+scikit-learn             -> scikit-learn   [framework]  domains: Machine Learning
+pandas, numpy, polars    -> …              [framework]  domains: Data engineering
+fastapi, uvicorn         -> FastAPI        [framework]  domains: REST APIs, Async services
+django, flask            -> …              [framework]  domains: Web backends
+pydantic                 -> Pydantic       [framework]
+sqlalchemy, alembic      -> SQLAlchemy     [framework]  domains: Databases
+chromadb, faiss, pgvector, qdrant -> …     [tool]       domains: Vector search, RAG
+boto3, aws-sdk-*         -> AWS SDK        [tool]       domains: Cloud (AWS)
+google-cloud-*           -> Google Cloud SDK [tool]     domains: Cloud (GCP)
+kubernetes, helm         -> Kubernetes     [tool]       domains: Container orchestration
+react, vue, svelte, next -> …              [framework]  domains: Frontend
+pytest, vitest, junit, gtest -> …          [tool]       domains: Automated testing
+eigen, opencv, boost, cuda, tbb -> …       [framework]  domains: (per entry: Numerical computing / Computer vision / GPU computing)
+```
+
+Rules for the table:
+- Matching is on the **normalised** dependency name (lowercase, `_`→`-`, extras
+  and version specifiers stripped), with explicit prefix wildcards only.
+- A dependency with **no** table entry is **kept**, not dropped — rendered under
+  "Other declared dependencies", so a niche but JD-relevant library still
+  reaches the extractor as a literal declared fact.
+- `domains` are the inferential part and are *only ever rendered with their
+  evidence* (§10.c).
+
+### 10.b — `src/tools/repo_analysis.py` — the networked half — **implemented 2026-07-25**
+
+New module so `github_client.py` does not grow a second responsibility; it holds
+the httpx calls and the deterministic scoring.
+
+```python
+@dataclass(frozen=True)
+class RepoAnalysis:
+    tech: list[DeclaredTech]
+    unmapped: list[str]
+    manifest_files: list[str]
+    source_bytes: int
+    source_files: int
+    directories: int
+    max_depth: int
+    test_files: int
+    practices: list[str]          # "GitHub Actions CI", "Docker", "Terraform", …
+    estimated_lines: int | None
+    language_bytes: dict[str, int]
+    commit_count: int | None
+    contributor_count: int | None
+    user_commit_count: int | None
+    releases: int | None
+    complexity_band: str          # "small" | "moderate" | "substantial" | "large"
+    degraded_reason: str | None   # set when analysis was cut short
+
+def analyze_repo(client, full_name, repo, username, language_bytes) -> RepoAnalysis | None
+```
+
+Call sequence per analysed repo (all optional, each degrading independently):
+
+1. `GET /repos/{full}/git/trees/{default_branch}?recursive=1` — **1 call**.
+   On `truncated: true`, keep only what the partial tree supports and set
+   `degraded_reason`.
+2. For each manifest found, capped at `GITHUB_MAX_MANIFESTS_PER_REPO`
+   (priority order: language manifest > Dockerfile > compose > CI workflow):
+   `GET /repos/{full}/git/blobs/{sha}` (base64) → `parse_manifest`. **≤4 calls.**
+3. Only when `GITHUB_ANALYZE_DEPTH=deep`:
+   `GET /repos/{full}/contributors?per_page=100&anon=false` (**1 call** —
+   contributor count *and* the user's own commit share, which is what separates
+   "sole author" from "one of twelve") and
+   `GET /repos/{full}/releases?per_page=1` reading the `Link` rel="last" page
+   number for the release count (**1 call**).
+
+Tree-derived definitions, fixed here so the implementation is unambiguous:
+- **source file** — a blob whose extension is in a `SOURCE_EXTENSIONS` set;
+  paths under `node_modules/`, `vendor/`, `third_party/`, `dist/`, `build/`,
+  `.venv/`, `site-packages/` and any `*.min.*` are excluded as vendored.
+- **test file** — path containing a `test`/`tests`/`spec` segment or a
+  `test_*` / `*_test.*` / `*.spec.*` basename.
+- **practices** — `.github/workflows/*` → "GitHub Actions CI"; `Dockerfile` →
+  "Docker"; `docker-compose*.y*ml` → "docker-compose"; `*.tf` → "Terraform";
+  `k8s/`|`*.yaml` with `kind:` under a `deploy/`|`charts/` path → "Kubernetes";
+  `Makefile`/`CMakeLists.txt` → "Make"/"CMake"; `.pre-commit-config.yaml` →
+  "pre-commit"; presence of test files → "Automated tests".
+  **As built:** Kubernetes is detected from path convention alone (a `.y*ml`
+  under a `k8s/`, `kubernetes/`, `charts/` or `helm/` segment) — the tree call
+  returns paths and sizes, never contents, so testing for a `kind:` key would
+  cost a blob fetch per candidate YAML, which is exactly the per-file cost this
+  phase refuses to pay. `.gitlab-ci.yml`/`Jenkinsfile`/`azure-pipelines.yml`
+  were added as "CI pipeline".
+
+**Estimated line count.** `estimated_lines = Σ (language_bytes[L] / divisor[L])`
+over languages **not** in an excluded set (JSON, YAML, Markdown, HTML, SVG,
+Jupyter Notebook, lock files — byte counts there are data, not code, and
+notebooks embed base64 outputs that inflate the figure by an order of
+magnitude). Divisors: Python 30, JavaScript 30, TypeScript 32, Java 33, C++ 26,
+C 25, Go 28, Rust 30, C# 33, Kotlin 32, Swift 30, Scala 32, Ruby 26, PHP 30,
+Shell 25, CSS 28, default 30. Rounded to 2 significant figures before
+rendering — a spuriously precise "13,412 lines" invites a CV bullet that
+asserts more than the method supports.
+
+**Complexity band** — additive score, then banded:
+
+| Signal | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| source files | <30 | 30–149 | 150–599 | ≥600 |
+| languages ≥5% share | ≤1 | 2–3 | ≥4 | — |
+| practices (distinct) | 0 | 1–2 | 3–4 | ≥5 |
+| commits | <50 | 50–299 | 300–1499 | ≥1500 |
+| contributors | 1 | 2–4 | ≥5 | — |
+
+Total 0–13 → `small` 0–2, `moderate` 3–5, `substantial` 6–9, `large` 10–13.
+Signals that could not be collected (no token, degraded call) score 0 and the
+band is rendered with "(from the signals available)" appended, so a
+rate-limited run does not silently under-sell a repo as a confident "small".
+
+### 10.c — Rendering, inside `_render_repo` — **implemented 2026-07-25**
+
+The new block is inserted **after** the existing `Languages:` line and **before**
+the README excerpt, so `split_repo_sections` / `render_repo_document` keep
+tiling the document exactly (their round-trip test must still pass unchanged).
+Target ≤14 lines per repo. Every line is omitted entirely when its data is
+absent — never rendered as "unknown" or "0", which the extractor would read as
+a fact.
+
+```
+Topics: langchain, rag, fastapi
+Declared technologies (from requirements.txt, pyproject.toml): LangChain, LangGraph,
+  FastAPI, Pydantic, PyTorch, SQLAlchemy
+Domains implied by those declared dependencies: Agentic AI (langgraph, langchain),
+  Deep Learning (torch), REST APIs (fastapi, uvicorn)
+Other declared dependencies (no known technology mapping): tenacity, orjson, structlog
+Code size: 412 KB across 214 source files (Python 361 KB, TypeScript 48 KB,
+  Dockerfile 2 KB); approximately 13,000 lines, estimated from language byte counts
+Structure: 31 directories, maximum path depth 6; 38 test files
+Engineering practices: GitHub Actions CI, Docker, docker-compose, Automated tests
+Activity: created 2023-02-11, last pushed 2026-07-20; 1,204 commits; 12 releases
+Authorship: 5 contributors; the user authored 1,102 of 1,204 commits (primary author)
+Scale and complexity: substantial (banded from the file, language, practice,
+  commit and contributor counts listed above)
+```
+
+Wording is load-bearing and must not be "tidied" later:
+- "**Declared** technologies (from *<file>*)" — states it came from a manifest,
+  not from reading the code.
+- "**Domains implied by those declared dependencies**" with the dependencies in
+  parentheses — this is the only inferential line, and it carries its evidence.
+- "**approximately** … **estimated from** language byte counts".
+- "**banded from** the … counts listed above".
+
+`skills/source-extraction/SKILL.md` gains one short section under the GitHub
+rules: a declared-dependency list is a literal fact and may become skills and
+`Project.technologies`; an *implied domain* may be extracted only together with
+the dependencies named beside it, and never as a bare skill; an estimated or
+banded figure may be restated only with its hedge intact.
+
+### 10.d — Ownership-tier rules (unchanged guarantees) — **held 2026-07-25**
+
+- `_render_external` gains **nothing**. External repos keep description +
+  language + contribution scope + PR titles.
+- The org tier keeps its existing preamble ("the projects themselves belong to
+  {owner}"), and the new authorship line reinforces rather than dilutes it: a
+  user with 40 of 3,000 commits renders as exactly that.
+- "Authorship" wording maps commit share to `sole author` (1 contributor),
+  `primary author` (user > 50%), `major contributor` (user > 20%), else
+  `contributor` — the phrases the tailoring model needs so it writes "led"
+  only where "led" is supported.
+
+### 10.e — Cheap extras worth adding at the same time — **implemented 2026-07-25**
+
+Ranked by JD-matching value per API call; all are free or near-free because the
+payload is already in hand:
+
+1. **`repo.topics`** — already present in the repo payload, **zero calls**, and
+   they are literally hand-curated keywords (`machine-learning`, `distributed-systems`).
+   Best value/cost ratio in the phase. Fallback `GET /repos/{full}/topics` only
+   if the field is absent.
+2. **Contribution window** — first/last commit date by the user (already
+   partially collected as `_contributed_at`), giving "3 years working in Go",
+   which is exactly how JDs phrase experience requirements.
+3. **Contributor count + user's share** (§10.d) — led vs. contributed.
+4. **Releases/tags count + `homepage`** — evidence of *shipped* software rather
+   than a scratch repo; "production experience" claims rest on this.
+5. **`archived` flag + `pushed_at`** — stops a dead 2019 repo being tailored as
+   current work.
+6. **First README paragraph, labelled "What it does"** — README is already
+   fetched; gives the problem domain (fintech, medical imaging, compilers) that
+   no dependency list can.
+7. **`license.spdx_id`** — one line, occasionally matters for OSS-heavy roles.
+
+Explicitly **not** doing: per-file source analysis, cyclomatic complexity,
+PR-review activity, code-quality scores. High call cost, low marginal signal for
+CV tailoring, and several would need the full source.
+
+### 10.f — Config (`src/config.py`) — Env vars added in Phase 10 — **implemented 2026-07-25**
+
+- `GITHUB_ANALYZE_DEPTH` (default `standard`) — `off` | `standard` (tree +
+  manifests) | `deep` (adds contributors + releases, 2 more calls/repo).
+- `GITHUB_MAX_ANALYZED_REPOS` (default `25`) — analyse the N most recently
+  active owned/org repos; the remainder render exactly as they do today.
+- `GITHUB_MAX_MANIFESTS_PER_REPO` (default `4`) — blob-fetch ceiling per repo.
+- `GITHUB_LOC_MODE` (default `estimate`) — `estimate` | `exact` (tarball
+  download and count, bandwidth-heavy) | `off`.
+
+**Call budget.** Today ~2 calls/repo. `standard` adds ≤5, `deep` adds ≤7, so
+25 analysed repos cost ≤175 extra calls — comfortable against the 5,000/hr
+authenticated limit, impossible against the 60/hr anonymous one. Therefore:
+**analysis is skipped entirely when no token is available**, logged once at
+INFO. This is a hard gate, not a soft preference.
+
+### 10.g — Token budget for the extraction LLM — **implemented 2026-07-25**
+
+The added block is ~12–18 lines per repo. `GITHUB_REPOS_PER_EXTRACTION`
+(default `10`) exists precisely because large GitHub documents already broke
+structured output (a response with no tool call at all, losing the whole
+source — see the Phase 5 note). Lower the effective default to **6 when
+`GITHUB_ANALYZE_DEPTH != off`**, and confirm against a real account with ~50
+repos before closing the phase. The Phase 9 staging editor is the safety valve:
+the user sees the enriched document and can trim it before extraction runs.
+
+### 10.h — Deferred, revisit only with evidence
+
+Structured `Project.scale` / `Project.complexity` fields on the schema, so
+tailoring can rank projects deterministically instead of reading prose. Blocked
+on a real run showing that the tailoring model actually uses the prose form;
+implementing it early costs changes in `src/models/schemas.py`,
+`src/agents/synthesis.py`, `src/agents/tailoring.py`,
+`src/tools/docx_renderer.py` and the profile editor UI for an unmeasured gain.
+
+### Suggested build order
+
+10.a (pure parsers — fully testable with no network) → 10.b (tree fetch,
+scoring) → 10.c (rendering + skill update) → 10.e (extras) → 10.f/10.g (config,
+budget) → docs.
+
+### Tests
+
+**`tests/unit/test_tech_manifest.py`** — new, no network:
+- `requirements.txt` with extras, markers, comments, `-r` includes, editable
+  installs, and pinned/unpinned versions → normalised names.
+- `pyproject.toml` in both PEP 621 and poetry layouts; `setup.py`
+  `install_requires`; `package.json` deps + devDeps; `pom.xml`; `go.mod`;
+  `Cargo.toml`; `CMakeLists.txt` (`find_package` + `target_link_libraries`);
+  `Makefile` with `-l` / `-I` / `pkg-config`.
+- The alias table: `langgraph` → LangGraph with the Agentic AI domain; `torch`
+  → PyTorch with Deep Learning; `fastapi` → FastAPI.
+- **An unmapped dependency survives verbatim** in `unmapped`, never dropped.
+- Malformed TOML/XML/JSON returns `[]` and does not raise.
+
+**`tests/unit/test_repo_analysis.py`** — new, `httpx.MockTransport`:
+- Tree fixture → expected `source_files` / `directories` / `max_depth` /
+  `test_files` / `practices`, with `node_modules/` and `dist/` excluded.
+- `truncated: true` → metadata-only result with `degraded_reason` set.
+- Manifest fetches respect `GITHUB_MAX_MANIFESTS_PER_REPO` in priority order.
+- Band boundaries: a fixture at each of `small`/`moderate`/`substantial`/`large`.
+- Estimated lines exclude JSON/YAML/Markdown/Notebook bytes.
+- A 403 on the tree returns `None` and logs a WARNING (caller falls back).
+
+**`tests/unit/test_github_client.py`** — extend the existing `_handler`:
+- An analysed owned repo renders the technology, size, structure, practices and
+  complexity lines, with the required hedging words present.
+- An **external** repo renders **no** analysis block (ownership guarantee).
+- `GITHUB_ANALYZE_DEPTH=off` and "no token" both reproduce today's output byte
+  for byte (regression guard for every existing rendering assertion).
+- `GITHUB_MAX_ANALYZED_REPOS` leaves the surplus repos in the old format.
+- An implied-domain line never appears without its parenthesised dependencies.
+- `split_repo_sections` / `render_repo_document` round-trip **exactly** with the
+  new lines present, and a README containing a fake `Declared technologies:`
+  line still cannot fake a repo boundary.
+
+### Docs to update (mandatory per CLAUDE.md)
+
+- `TECHNICAL-DESIGN.md` — §3 GitHub ingestion rewritten for the tree-based
+  analysis; `tech_manifest.py` and `repo_analysis.py` added to the component
+  diagram and file layout; the "evidence beside every inference" rule recorded
+  as a design constraint, not a style preference.
+- `OPERATIONS.md` — the four new env vars in the table, the per-repo call
+  budget, and the "no token ⇒ no analysis" gate.
+- `PRODUCT-GUIDE.md` — richer GitHub projects; what the complexity band means
+  and what it is computed from; the estimate caveat on line counts.
+- `API-REFERENCE.md` — `POST /github/load` response gains
+  `analyzed_repo_count`; no other signature change (note that explicitly).
+- `PLAN.md` — this section, marked implemented per sub-step.
+- `HISTORY.md` — one entry per merged sub-step, newest first.
+
+### Verification (end of Phase 10)
+
+With a real token, ingest an account holding at least one LLM/agent repo, one
+C++ repo and one archived repo, then confirm in the Phase 9 staging window:
+
+1. The LangChain/LangGraph repo lists **LangChain, LangGraph, FastAPI** under
+   declared technologies and **Agentic AI / Deep Learning** only as implied
+   domains **with** their dependencies named.
+2. The C++ repo's technologies come from `CMakeLists.txt`/`Makefile`, not from
+   `/languages`.
+3. Every repo shows a size line with "approximately"/"estimated" intact and a
+   complexity band consistent with the counts printed beside it.
+4. External-tier repos show **no** analysis block.
+5. Tailor against a JD naming "LangChain, agentic systems, FastAPI" and confirm
+   the matching repos surface in `selected_projects` with those technologies —
+   and that the validation gate raises **no** new flags (if it does, the
+   rendering is over-claiming and the wording, not the gate, is wrong).
+6. Re-run with `GITHUB_ANALYZE_DEPTH=off` and confirm the document is identical
+   to the pre-Phase-10 output.
+7. The token appears in no log line and in no file under `data/`.
 
 ---
 

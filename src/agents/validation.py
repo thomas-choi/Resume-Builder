@@ -42,7 +42,9 @@ def _best_similarity(claim: str, candidates: list[str]) -> float:
 
 
 def _llm_check(profile: CareerProfile, claim: str) -> _ClaimCheck:
-    llm = make_llm(config.VALIDATION_MODEL).with_structured_output(_ClaimCheck)
+    llm = make_llm(
+        config.VALIDATION_MODEL, temperature=config.VALIDATION_TEMPERATURE
+    ).with_structured_output(_ClaimCheck)
     return llm.invoke(
         [
             ("system", validation_prompt.SYSTEM.format(skill=resolve_skill("anti-fabrication"))),

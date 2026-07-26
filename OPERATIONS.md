@@ -43,10 +43,21 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 | `GITHUB_INCLUDE_PRIVATE` | no | `true` | Whether private repos are ingested on the self-token path. Their names, descriptions and README excerpts then reach the extraction LLM and are stored under `data/sources/`. `false` → public repos only, while private **org membership** is still discovered |
 | `GITHUB_MAX_CONTRIBUTION_PROBES` | no | `150` | Budget for the `GET /repos/{full}/commits?author=` probes that prove a non-owned repo was actually worked on. Repos beyond the budget are dropped, never assumed |
 | `GITHUB_MAX_ORG_REPOS` | no | `20` | How many organization/collaborator repos to render, newest contribution first. Each organization keeps at least one repo before recency fills the rest, so an old employer is not evicted by a busy current one |
-| `GITHUB_REPOS_PER_EXTRACTION` | no | `10` | How many repos go into one extraction call for a GitHub source. Lower = more calls but less risk of the model truncating (or omitting) its structured output; raise it only if extraction is reliably clean and you want fewer calls |
+| `GITHUB_ANALYZE_DEPTH` | no | `standard` | Repository depth analysis (Phase 10): `off` = pre-Phase-10 rendering; `standard` = one recursive tree call + up to `GITHUB_MAX_MANIFESTS_PER_REPO` blob fetches per repo, yielding declared technologies, code size, structure, practices and a complexity band; `deep` = also contributors and releases (2 more calls/repo), which is what produces the authorship line. **Analysis is skipped entirely without a token**, whatever this is set to — the anonymous 60 req/h limit cannot fund it. Any other value is treated as `standard` |
+| `GITHUB_MAX_ANALYZED_REPOS` | no | `25` | How many owned/org repos to analyse, most recently pushed first. The rest render exactly as they did before Phase 10 |
+| `GITHUB_MAX_MANIFESTS_PER_REPO` | no | `4` | Blob-fetch ceiling per analysed repo. Manifests are ranked language manifest → Dockerfile → compose → CI workflow, shallower path first, so the budget is spent on the files that name the stack |
+| `GITHUB_LOC_MODE` | no | `estimate` | `estimate` derives a hedged line count from the exact `/languages` byte counts at zero extra call cost; `off` omits the figure. (`exact`, a tarball download and real count, is specified in PLAN.md §10.b but **not implemented** — it is treated as `estimate`) |
+| `GITHUB_REPOS_PER_EXTRACTION` | no | `6` when `GITHUB_ANALYZE_DEPTH` is on, else `10` | How many repos go into one extraction call for a GitHub source. Lower = more calls but less risk of the model truncating (or omitting) its structured output; raise it only if extraction is reliably clean and you want fewer calls. The default drops with analysis on because each repo's section grows by ~12-18 lines; an explicit value always wins |
 | `LLM_PROVIDER` | no | `anthropic` | Provider switch (same method as FUND `get_llm`): `anthropic`, `openai`, `google`, `nvidia`, `llamacpp`, `deepseek`, `openrouter`. Non-Anthropic providers need their `langchain-*` package installed and `*_MODEL` vars set to that provider's model ids. Packages for `anthropic`, `openai`, `google`, `nvidia`, `llamacpp` and `deepseek` (`langchain-deepseek`) ship in `requirements.txt` — and therefore in the Docker image; only `openrouter` (`langchain_openrouter`, imported by `src/agents/llm.py`) needs a manual `pip install` and a rebuild. For `deepseek` the factory disables thinking mode per request — DeepSeek thinking models reject the forced tool call that structured output requires. |
 | `LLM_API_KEY` | no | falls back to `ANTHROPIC_API_KEY` | Provider API key (*required if `LLM_PROVIDER` isn't `anthropic`) |
-| `LLM_TEMPERATURE` | no | unset | Sampling temperature; leave unset for current Claude models (they reject non-default sampling params). For local/OSS providers set ~`0.2` — low temperature keeps the extraction and validation stages factual, which the anti-fabrication gate depends on |
+| `LLM_TEMPERATURE` | no | unset | Global sampling temperature and the fallback for every per-stage setting below; leave unset for current Claude models (they reject non-default sampling params). For local/OSS providers set ~`0.2` — low temperature keeps the extraction and validation stages factual, which the anti-fabrication gate depends on |
+| `EXTRACTION_TEMPERATURE` | no | `LLM_TEMPERATURE` | Temperature for per-source extraction. Extraction is transcription, and sampling its forced tool call warmly is what makes malformed tool calls (and skipped repos) likely — set `0`–`0.2` here even when the writing stages run warmer |
+| `SYNTHESIS_TEMPERATURE` | no | `LLM_TEMPERATURE` | Temperature for profile synthesis (merge/dedupe — also closer to transcription than to writing) |
+| `TAILORING_TEMPERATURE` | no | `LLM_TEMPERATURE` | Temperature for job analysis + CV tailoring, the stages where some variance helps the prose |
+| `COVER_LETTER_TEMPERATURE` | no | `TAILORING_TEMPERATURE` | Same task as tailoring, so it follows that tier unless set |
+| `VALIDATION_TEMPERATURE` | no | `LLM_TEMPERATURE` | Temperature for the anti-fabrication cross-check; keep it as low as extraction |
+| `REVIEW_TEMPERATURE` | no | `VALIDATION_TEMPERATURE` | Temperature for the reviewer's brief — it explains that gate, so it follows that tier unless set |
+| `EXTRACTION_MAX_ATTEMPTS` | no | `3` | How many times one extraction call is issued before the source (or, for a GitHub source, the repo) is reported as skipped. Structured output is sampled, so an unusable response is usually a bad draw rather than a bad document: a repo measured at 40 clean answers out of 42 was being skipped on one bad draw. Only parse/validation failures are retried — provider and transport errors are not. `1` restores the pre-5.d single-shot behaviour |
 | `LLM_MAX_TOKENS` | no | `8000` | Default output token cap per LLM call |
 | `LLM_BASE_URL` | no | — | Provider base URL override (e.g. local llama.cpp) |
 | `LLM_STREAM_TIMEOUT_S` | no | `90` | Max seconds of provider-client inactivity before abort. Raise to `300` for local llama.cpp — an 8k-token synthesis output on local hardware can legitimately exceed 90 s |
@@ -261,17 +272,31 @@ failed batch is retried one repo at a time so the loss is one repo instead of
 fifty. Repos that fail even alone are reported (see below) and dropped, and the
 run continues.
 
+**Every call is re-asked before anything is skipped.** Structured output is
+sampled, so an unusable response is normally a bad draw and not a bad document:
+the repo behind `Skipped 1 — … returned no usable output` answered correctly on
+40 of 42 measured attempts. Each call is therefore issued up to
+`EXTRACTION_MAX_ATTEMPTS` times (default 3), and a response whose tool-call
+arguments are *nearly* valid JSON is repaired rather than discarded — see the
+troubleshooting note below for what the logs look like.
+
 **Sampling settings matter most here.** Extraction, synthesis and validation all
 use forced-tool-call structured output, and sampling that call at a high
-temperature makes "no tool call returned" markedly more likely. A run observed
-using `LLM_TEMPERATURE=0.9` with `LLM_MAX_TOKENS=16384` for every stage is what
-produced the failure above. If you set `LLM_TEMPERATURE` at all, keep it low
-(~`0.2`); there is deliberately no per-stage temperature knob.
+temperature makes malformed and missing tool calls markedly more likely. A run
+observed using `LLM_TEMPERATURE=0.9` with `LLM_MAX_TOKENS=16384` for every stage
+is what produced the failures above. Set `EXTRACTION_TEMPERATURE` (and
+`VALIDATION_TEMPERATURE`) to `0`–`0.2` and leave `TAILORING_TEMPERATURE` warm if
+you want variety in the prose — the per-stage knobs exist precisely so one global
+value does not have to serve transcription and writing at once.
 
 **Rate limits.** Unauthenticated: 60 core req/h and **10 search req/min**;
 with `GITHUB_TOKEN`: 5000 core req/h and 30 search req/min. Each owned/org repo
 costs 2 extra calls (languages + README) plus at most 1 commit probe; external
-repos cost none. The merged-PR search is fetched as a single page. Every
+repos cost none. Phase 10 analysis adds up to 5 calls per analysed repo at
+`GITHUB_ANALYZE_DEPTH=standard` (1 tree + 4 manifest blobs) and up to 7 at
+`deep`, so the default budget of 25 analysed repos is ~125-175 extra calls —
+comfortable against 5000/h, impossible against 60/h, which is why no token means
+no analysis at all (logged once at INFO). The merged-PR search is fetched as a single page. Every
 degradation path logs a `WARNING` and keeps the ingest alive: a 403/429 on the
 search drops the external section, and a 403/429 on a commit probe stops the
 sweep and drops the remaining organization repos. Set
@@ -928,7 +953,34 @@ Each `POST /tailor` execution is likewise tagged with a `tailor_id`:
   `finish_reason`, token usage and a content preview instead of the bare `: None`
   it used to print — check those first, since a `length` finish reason means the
   batch was too big and `GITHUB_REPOS_PER_EXTRACTION` should come down.
+- **Reading a skipped source (Phase 5.d).** `tool_calls=0` alone used to read as
+  "the model answered nothing", when the truth was often "the model answered with
+  JSON that did not parse". The diagnostics line now also carries
+  `invalid_tool_calls=N (args=… chars, error=…)`; three log lines tell you which
+  case you are in:
+  - `repaired malformed tool-call arguments` — a near-valid payload (typically a
+    stray `}`) was recovered; nothing was lost, no action needed.
+  - `attempt N/M produced no usable output` followed by a success — a bad draw,
+    absorbed by `EXTRACTION_MAX_ATTEMPTS`. Frequent occurrences mean
+    `EXTRACTION_TEMPERATURE` is too high for the provider.
+  - `lost field(s) … to salvage, re-asking` / `keeping the partial extraction` — a
+    field such as `skills` came back degenerate (`"skills": "false"`) and every
+    attempt was lossy. The profile is still built, minus that field for that repo.
+
+  A repo only reaches the UI's skipped list after every attempt failed; with a
+  `length` finish reason, lower `GITHUB_REPOS_PER_EXTRACTION`, otherwise lower
+  `EXTRACTION_TEMPERATURE` or raise `EXTRACTION_MAX_ATTEMPTS`.
 - **Profile picker + larger fonts (Phase 8) — no setup change.** No env vars, no
   dependencies and no build change. `GET /profiles` is a read-only endpoint over
   the same per-user `data/profiles/` tree already documented above (it enumerates
   the caller's own profiles for the header dropdown); the font change is CSS only.
+- **Repository depth analysis (Phase 10) — four new env vars, no new dependencies.**
+  `GITHUB_ANALYZE_DEPTH`, `GITHUB_MAX_ANALYZED_REPOS`, `GITHUB_MAX_MANIFESTS_PER_REPO`
+  and `GITHUB_LOC_MODE` are documented in the table above, and
+  `GITHUB_REPOS_PER_EXTRACTION` now defaults to `6` rather than `10` while
+  analysis is on. No new packages (stdlib plus the `pyyaml` already pinned in
+  `requirements.txt`), no build or deployment change. Two operational notes: the
+  parsers deliberately avoid `tomllib`, so they run unchanged on the 3.10 venv as
+  well as on 3.11+; and analysis is **skipped entirely without a token**, so a
+  tokenless deployment sees exactly the pre-Phase-10 document and one INFO line
+  saying why.

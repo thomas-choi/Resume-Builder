@@ -28,7 +28,9 @@ def _profile_json(profile: CareerProfile) -> str:
 
 def tailor(profile: CareerProfile, requirements: JobRequirements) -> TailoredCV:
     """Generate a job-targeted CV from the canonical profile."""
-    llm = make_llm(config.TAILORING_MODEL).with_structured_output(TailoredCV)
+    llm = make_llm(
+        config.TAILORING_MODEL, temperature=config.TAILORING_TEMPERATURE
+    ).with_structured_output(TailoredCV)
     return llm.invoke(
         [
             (
@@ -69,7 +71,9 @@ def generate_cover_letter(
     Returns:
         The generated cover letter.
     """
-    llm = make_llm(config.COVER_LETTER_MODEL).with_structured_output(CoverLetter)
+    llm = make_llm(
+        config.COVER_LETTER_MODEL, temperature=config.COVER_LETTER_TEMPERATURE
+    ).with_structured_output(CoverLetter)
     return llm.invoke(
         [
             (
