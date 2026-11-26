@@ -299,6 +299,41 @@ existing `github[%s]: token viewer=%s` DEBUG line logs the *resolved login*,
 which is exactly the non-secret part worth having). It is held nowhere after the
 request: not in `data/`, and in the UI not in `localStorage` either.
 
+### A GitHub fetch failure is a source error, not a 500 (2026-11-26)
+
+`POST /ingest` fetches GitHub **before** the ingestion graph runs, so the
+graph's per-source isolation (`extract_source` → `source_errors`) never saw a
+fetch that failed: `_list_repos` called `raise_for_status()` on the public
+`/users/{u}/repos` listing and the resulting `httpx.HTTPStatusError` escaped as
+a 500, discarding the CV/LinkedIn sources that had already parsed. The
+triggering case was an email address typed as the username combined with an
+expired token — GitHub answers a bad token with 401 on *every* endpoint,
+public ones included.
+
+Now `fetch_github_profile` validates the login up front
+(`validate_username`, rejecting `@` with a pointed message) and turns a
+401/403/404 on the repo listing into `GitHubFetchError` with a readable
+reason (never containing the token). The route catches `GitHubFetchError` and
+`httpx.HTTPError` into a `fetch_errors` list that `_run_ingestion` publishes as
+`warning` SSE events before streaming the graph and prepends to the response's
+`source_errors`; nothing is archived for the failed source. If no other source
+was supplied the route answers 400 with the reason instead.
+
+```mermaid
+flowchart TD
+    A[POST /ingest] --> B{github_username?}
+    B -- no --> E
+    B -- yes --> C[fetch_github_profile]
+    C -- ok --> D[archive github.json, add to sources]
+    C -- GitHubFetchError / httpx.HTTPError --> F[fetch_errors += github:user]
+    D --> E{any sources?}
+    F --> E
+    E -- no, fetch_errors --> G[400 with reason]
+    E -- no --> H[400 provide a source]
+    E -- yes --> I[_run_ingestion: warn fetch_errors, stream graph]
+    I --> J[200, source_errors = fetch_errors + graph errors]
+```
+
 ### Same-named uploads stay distinct (Phase 5.b, 2026-07-21)
 
 `run_store.save_source_file` wrote to `sources/{run_id}/{category}/{filename}`,

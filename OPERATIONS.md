@@ -103,6 +103,14 @@ VM carry a `# VM:` hint. `tests/unit/test_config.py` fails if the template and
 mail needs SMTP only with `EMAIL_BACKEND=smtp`), but always set in this project's
 `.env`/`.env.prod` — the template lists them in its REQUIRED block.
 
+**An invalid `GITHUB_TOKEN` is worse than none.** GitHub answers a bad token
+with 401 on every endpoint, public ones included, so an expired or revoked
+token makes every GitHub ingest fail. The run no longer 500s — the GitHub source
+is skipped with `GitHub rejected the token (401)…` in `source_errors` and the
+log shows `github: /user returned 401` — but no GitHub data is ingested until
+the token is replaced (or removed) and the container restarted. No env var
+added or removed by this change.
+
 > **Enforcement is on (Phase 7.d).** With `AUTH_ENABLED=true` every business
 > route (`/ingest`, `/profile/*`, `/tailor*`, `/document/*`) requires a valid
 > session cookie and returns `401` without one; each account's runs live under

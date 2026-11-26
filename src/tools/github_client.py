@@ -66,6 +66,39 @@ GRAPHQL_CONTRIBUTED_REPOS = 50
 PER_PAGE = 100
 MAX_PAGES = 5
 
+# GitHub logins: alphanumerics and hyphens, 1-39 chars, no leading/trailing
+# hyphen. Kept lenient on consecutive hyphens (legacy accounts have them).
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+class GitHubFetchError(Exception):
+    """The GitHub source could not be fetched at all (bad username or token).
+
+    Raised with a human-readable message that is safe to show the user and
+    never contains the token.
+    """
+
+
+def validate_username(username: str) -> str:
+    """Return ``username`` stripped, or raise if it cannot be a GitHub login.
+
+    Catches the common mistake of entering an email address, which GitHub
+    would otherwise answer with an opaque 401/404.
+
+    Raises:
+        GitHubFetchError: the value is not a syntactically valid login.
+    """
+    name = (username or "").strip()
+    if "@" in name:
+        raise GitHubFetchError(
+            f"{name!r} looks like an email address — enter your GitHub login "
+            "(the name in github.com/<login>), not your email"
+        )
+    if not _USERNAME_RE.match(name):
+        raise GitHubFetchError(f"{name!r} is not a valid GitHub username")
+    return name
+
+
 _CONTRIBUTED_REPOS_QUERY = """
 query($login: String!, $first: Int!) {
   user(login: $login) {
@@ -200,6 +233,18 @@ def _list_repos(client: httpx.Client, username: str, is_self: bool) -> list[dict
             f"/users/{username}/repos",
             params={"sort": "updated", "per_page": MAX_REPOS, "type": "all"},
         )
+        if resp.status_code == 401:
+            raise GitHubFetchError(
+                "GitHub rejected the token (401) — it is expired, revoked or "
+                "malformed; fix github_token / GITHUB_TOKEN or leave it blank"
+            )
+        if resp.status_code == 403:
+            raise GitHubFetchError(
+                "GitHub refused the request (403) — likely rate-limited; "
+                "try again later or supply a valid token"
+            )
+        if resp.status_code == 404:
+            raise GitHubFetchError(f"GitHub user {username!r} not found (404)")
         resp.raise_for_status()
         repos = resp.json()
     return [r for r in repos if not r.get("fork")]
@@ -688,7 +733,12 @@ def fetch_github_profile(
 
     Returns:
         A SourceDocument summarizing the user's public GitHub activity.
+
+    Raises:
+        GitHubFetchError: the username is invalid, or GitHub rejected the
+            request outright (bad token, rate limit, unknown user).
     """
+    username = validate_username(username)
     token = token or config.GITHUB_TOKEN
     own_client = client is None
     client = client or httpx.Client(

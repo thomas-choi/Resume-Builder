@@ -106,6 +106,14 @@ quietly lost a whole source can no longer look like a clean one. If a source is
 *entirely* unreadable it is dropped with the rest of the run continuing, and
 only a run where nothing at all could be read fails outright.
 
+The same holds when GitHub itself can't be reached: if you type your email
+instead of your GitHub login, or the GitHub token is expired or revoked, the
+GitHub part is skipped with a message saying exactly which (for example
+*"GitHub rejected the token (401)…"*) and your CV, LinkedIn export and notes
+are still turned into a profile. Previously this failed the whole upload with a
+generic server error. If GitHub was the only thing you gave, the upload is
+rejected with that same message so you can fix it and retry.
+
 Your GitHub repositories are read a handful at a time rather than all at once.
 That matters for a practical reason: asked for fifty repositories in a single
 answer, the model sometimes returned nothing usable and the whole GitHub source

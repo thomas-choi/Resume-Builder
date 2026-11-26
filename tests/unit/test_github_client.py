@@ -9,10 +9,12 @@ import pytest
 from src import config
 from src.tools.github_client import (
     API_BASE,
+    GitHubFetchError,
     fetch_github_profile,
     free_text_source,
     render_repo_document,
     split_repo_sections,
+    validate_username,
 )
 
 
@@ -643,3 +645,37 @@ def test_free_text_source():
     doc = free_text_source("  I also mentor junior devs.  ")
     assert doc.id == "free_text"
     assert doc.raw_text == "I also mentor junior devs."
+
+
+# --- Bad username / rejected token (fix/github-ingest-401) -------------------
+
+
+@pytest.mark.parametrize("bad", ["someone@example.com", "-alice", "a b", ""])
+def test_invalid_username_is_rejected_before_any_request(bad):
+    def no_network(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"request made for invalid username: {request.url}")
+
+    with pytest.raises(GitHubFetchError):
+        fetch_github_profile(bad, client=_client(no_network))
+
+
+def test_email_username_gets_a_pointed_message():
+    with pytest.raises(GitHubFetchError, match="email address"):
+        validate_username("someone@example.com")
+
+
+def test_validate_username_strips_whitespace():
+    assert validate_username("  alice ") == "alice"
+
+
+@pytest.mark.parametrize(
+    ("status", "needle"), [(401, "rejected the token"), (403, "403"), (404, "not found")]
+)
+def test_repo_listing_failure_raises_a_clear_error(status, needle):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/alice/repos":
+            return httpx.Response(status, json={"message": "nope"})
+        return _handler(request)
+
+    with pytest.raises(GitHubFetchError, match=needle):
+        fetch_github_profile("alice", client=_client(handler))

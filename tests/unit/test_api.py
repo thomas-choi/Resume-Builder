@@ -373,6 +373,60 @@ def test_ingest_reports_skipped_repos_in_the_response_and_over_sse(
     ]
 
 
+def _failing_fetch_github(message: str):
+    """Stand-in for `fetch_github_profile` that fails like a rejected token."""
+    from src.tools.github_client import GitHubFetchError
+
+    def fake_fetch(username, client=None, token=None):
+        raise GitHubFetchError(message)
+
+    return fake_fetch
+
+
+def test_ingest_survives_a_failed_github_fetch(client, monkeypatch, sample_profile):
+    """A rejected GitHub token is a warning, not a 500 that drops the other sources."""
+    final_state = {"profile": sample_profile, "profile_id": "abc123", "version": 1}
+    graph = FakeIngestionGraph(final_state)
+    monkeypatch.setattr(routes, "build_ingestion_graph", lambda: graph)
+    monkeypatch.setattr(
+        routes, "fetch_github_profile", _failing_fetch_github("GitHub rejected the token (401)")
+    )
+    resp = client.post(
+        "/ingest",
+        data={
+            "job_id": "job-gh401",
+            "github_username": "alice",
+            "free_text": "Senior engineer, 10 years Python.",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["source_errors"] == [
+        {"source": "github:alice", "repo": None, "reason": "GitHub rejected the token (401)"}
+    ]
+    # The surviving source still reached the graph; the failed one was not archived.
+    received = graph.received_state["sources"]
+    assert len(received) == 1 and received[0].source_type != "github"
+    assert not (_ur() / "sources" / "job-gh401" / "github").exists()
+
+    queue = routes.jobs.get("job-gh401")
+    published = []
+    while not queue.empty():
+        published.append(queue.get_nowait())
+    warnings = [e["data"] for e in published if e.get("event") == "warning"]
+    assert warnings == ["github:alice: GitHub rejected the token (401)"]
+
+
+def test_ingest_with_only_a_failed_github_fetch_is_400(client, monkeypatch):
+    monkeypatch.setattr(
+        routes, "fetch_github_profile", _failing_fetch_github("not a valid GitHub username")
+    )
+    resp = client.post(
+        "/ingest", data={"job_id": "job-gh-only", "github_username": "a@b.com"}
+    )
+    assert resp.status_code == 400
+    assert "not a valid GitHub username" in resp.json()["detail"]
+
+
 def test_ingest_reports_no_errors_on_a_clean_run(client, monkeypatch, sample_profile):
     final_state = {"profile": sample_profile, "profile_id": "abc123", "version": 1}
     monkeypatch.setattr(

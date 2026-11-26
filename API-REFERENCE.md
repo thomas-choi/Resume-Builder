@@ -43,7 +43,7 @@ tagged with a `run_id` that archives the raw inputs under
 |---|---|---|---|
 | `cv` | file(s) | no* | One or more `.docx` / `.pdf` CVs |
 | `linkedin_export` | file(s) | no* | One or more official LinkedIn data exports — the `.zip` from Settings → "Get a copy of your data", or a single `.csv` from it (e.g. `Positions.csv`). Other extensions → 400; an archive with no recognizable section → 400 |
-| `github_username` | text | no* | GitHub profile to ingest — owned repos, org/collaborator repos, and contributions to external repos |
+| `github_username` | text | no* | GitHub **login** to ingest (the name in `github.com/<login>`, not an email) — owned repos, org/collaborator repos, and contributions to external repos. An invalid login, a rejected token (401), a rate limit (403) or an unknown user (404) does not fail the request: the GitHub source is skipped and reported in `source_errors` (see below) |
 | `github_token` | text | no | GitHub token **for this request only**, overriding the server's `GITHUB_TOKEN`. A token belonging to `github_username` also unlocks their private repos and private org memberships; a token for anyone else only raises rate limits and never reaches a viewer endpoint. Blank/omitted → the configured `GITHUB_TOKEN` is used. Never archived, never written to `manifest.json`, never logged |
 | `free_text` | text | no* | Pasted bio/notes passthrough (also the LinkedIn-summary path) |
 | `job_id` | text | no | Client-generated id for SSE progress; subscribe to `GET /ingest/{job_id}/events` before POSTing. Server generates one if omitted. Doubles as the `run_id`. |
@@ -53,6 +53,13 @@ tagged with a `run_id` that archives the raw inputs under
 required (else 400). Unsupported CV or LinkedIn-export extensions → 400; an
 unreadable LinkedIn export (corrupt ZIP, or no recognized section) → 400. An
 invalid `profile_id` → 400. Graph failure → 500.
+
+A GitHub source that cannot be fetched at all (email-style or otherwise
+invalid `github_username`, token rejected, rate-limited, user not found) is
+skipped and listed in `source_errors` as
+`{"source": "github:<username>", "repo": null, "reason": "…"}`, with the
+remaining sources ingested as usual. When GitHub was the **only** source, the
+request fails with **400** and the reason as `detail` instead.
 
 **Response 200:**
 

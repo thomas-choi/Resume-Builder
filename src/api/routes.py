@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 
 import anyio
+import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from langgraph.types import Command
@@ -20,7 +21,11 @@ from src.agents.tailoring_graph import build_tailoring_graph
 from src.api.deps import current_user
 from src.models.schemas import CareerProfile, ReviewDecision, SourceDocument, User
 from src.tools.docx_reader import read_docx
-from src.tools.github_client import fetch_github_profile, free_text_source
+from src.tools.github_client import (
+    GitHubFetchError,
+    fetch_github_profile,
+    free_text_source,
+)
 from src.tools.linkedin_export import read_linkedin_export
 from src.tools.pdf_reader import read_pdf
 from src.utils import auth_store, document_store, profile_store, run_store
@@ -272,10 +277,30 @@ async def ingest(
         doc, entry = _load_linkedin_export(email, run_id, upload)
         sources.append(doc)
         manifest_entries.append(entry)
+    # Failures of a source fetched before the graph runs (today: GitHub). They
+    # join the graph's own `source_errors` so one bad source never sinks the rest.
+    fetch_errors: list[dict] = []
+    gh_doc: SourceDocument | None = None
     if github_username:
-        gh_doc = await anyio.to_thread.run_sync(
-            partial(fetch_github_profile, github_username, token=github_token)
-        )
+        try:
+            gh_doc = await anyio.to_thread.run_sync(
+                partial(fetch_github_profile, github_username, token=github_token)
+            )
+        except (GitHubFetchError, httpx.HTTPError) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, GitHubFetchError)
+                else f"GitHub request failed ({type(exc).__name__})"
+            )
+            logger.warning("ingest: GitHub source skipped: %s", reason)
+            fetch_errors.append(
+                {
+                    "source": f"github:{github_username.strip()}",
+                    "repo": None,
+                    "reason": reason,
+                }
+            )
+    if gh_doc is not None:
         gh_bytes = gh_doc.model_dump_json(indent=2).encode("utf-8")
         gh_path = run_store.save_source_file(
             email, run_id, "github", "github.json", gh_bytes
@@ -299,6 +324,8 @@ async def ingest(
             run_store.source_entry("linkedin", ft_path, ft_bytes, source_id=ft_doc.id)
         )
     if not sources:
+        if fetch_errors:
+            raise HTTPException(400, _warning_text(fetch_errors[0]))
         raise HTTPException(
             400,
             "provide at least one source (cv, linkedin_export, github_username, free_text)",
@@ -306,23 +333,35 @@ async def ingest(
 
     run_store.write_manifest(email, run_id, manifest_entries)
 
-    return await _run_ingestion(email, run_id, sources, profile_id)
+    return await _run_ingestion(email, run_id, sources, profile_id, fetch_errors)
 
 
 async def _run_ingestion(
-    email: str, run_id: str, sources: list[SourceDocument], profile_id: str | None
+    email: str,
+    run_id: str,
+    sources: list[SourceDocument],
+    profile_id: str | None,
+    fetch_errors: list[dict] | None = None,
 ) -> dict:
     """Stream the ingestion graph over `sources` and shape the `/ingest` response.
 
     Shared by `POST /ingest` (fresh sources) and `POST /ingest/{run_id}/retry`
     (sources replayed from a previous run's archive, PLAN.md Phase 9.c) so both
     endpoints get identical SSE progress events and error handling.
+
+    `fetch_errors` are sources that failed before the graph ran (a GitHub
+    fetch); they are announced as `warning` events up front and prepended to
+    the response's `source_errors`.
     """
+    fetch_errors = fetch_errors or []
     queue = jobs.create(run_id, auth_store.uid(email))
     loop = asyncio.get_running_loop()
 
     def publish(event: dict) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    for error in fetch_errors:
+        publish({"event": "warning", "data": _warning_text(error)})
 
     def run_graph() -> dict:
         set_run_id(run_id)
@@ -361,7 +400,7 @@ async def _run_ingestion(
         "version": state["version"],
         # Partial success is still success, but it is never silent: every item
         # the extractor could not read is named here.
-        "source_errors": state.get("source_errors") or [],
+        "source_errors": fetch_errors + (state.get("source_errors") or []),
         "profile": profile.model_dump(),
     }
 
