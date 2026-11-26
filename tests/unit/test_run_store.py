@@ -102,3 +102,36 @@ def test_save_output_without_manifest_still_writes(data_dir, sample_profile):
     )
     assert path.exists()
     assert run_store.load_manifest(TEST_EMAIL, "orphan") is None
+
+
+def test_write_manifest_records_retried_from(data_dir):
+    run_store.write_manifest(
+        TEST_EMAIL, "run-2", [{"category": "github", "filename": "github.json"}],
+        retried_from="run-1",
+    )
+    manifest = run_store.load_manifest(TEST_EMAIL, "run-2")
+    assert manifest["retried_from"] == "run-1"
+
+
+def test_write_manifest_omits_retried_from_for_an_ordinary_run(data_dir):
+    run_store.write_manifest(TEST_EMAIL, "run-1", [])
+    manifest = run_store.load_manifest(TEST_EMAIL, "run-1")
+    assert "retried_from" not in manifest
+
+
+def test_add_source_entry_preserves_retried_from(data_dir):
+    run_store.write_manifest(TEST_EMAIL, "run-2", [], retried_from="run-1")
+    run_store.add_source_entry(
+        TEST_EMAIL, "run-2", {"category": "cv", "filename": "resume.docx"}
+    )
+    manifest = run_store.load_manifest(TEST_EMAIL, "run-2")
+    assert manifest["retried_from"] == "run-1"
+    assert manifest["sources"] == [{"category": "cv", "filename": "resume.docx"}]
+
+
+def test_link_profile_preserves_retried_from(data_dir):
+    run_store.write_manifest(TEST_EMAIL, "run-2", [], retried_from="run-1")
+    run_store.link_profile(TEST_EMAIL, "run-2", "abc123", 1)
+    manifest = run_store.load_manifest(TEST_EMAIL, "run-2")
+    assert manifest["retried_from"] == "run-1"
+    assert manifest["profile_id"] == "abc123"

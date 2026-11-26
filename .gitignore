@@ -152,7 +152,7 @@ activemq-data/
 # Environments
 .env
 # The filled-in production env for the cloud VM (API key + SMTP password).
-# .env.prod.example, the template, IS tracked.
+# Created from .env.example (the single template, which IS tracked).
 .env.prod
 .envrc
 .venv
@@ -232,3 +232,10 @@ logs/
 node_modules/
 frontend/dist/
 npm-debug.log*
+
+Thomas*.pdf
+Thomas*.docx
+*LinkedInDataExport*.zip
+
+# Ad-hoc env variants (e.g. .env-bed) hold real secrets too; .env.example stays tracked.
+.env-*

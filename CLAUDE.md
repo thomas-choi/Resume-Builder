@@ -45,7 +45,7 @@ All four planned phases are implemented — Phase 1 (core pipeline + FastAPI + D
 # setup (Python 3.11 venv)
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env    # fill in ANTHROPIC_API_KEY
+cp .env.example .env    # fill in LLM_PROVIDER, LLM_API_KEY, SMTP_PASSWORD, GITHUB_TOKEN
 
 # run the API locally
 uvicorn src.api.main:app --reload
@@ -63,7 +63,7 @@ npm test                 # vitest + Testing Library
 
 # tests
 pytest tests/unit/ -v    # unit tests — all LLMs mocked, no network
-pytest -m integration    # real-API end-to-end (needs ANTHROPIC_API_KEY)
+pytest -m integration    # real-API end-to-end (needs LLM_API_KEY, LLM_PROVIDER=anthropic)
 ```
 
 Unit tests run by default (`pytest.ini` excludes the `integration` marker). Mock LLM calls by monkeypatching `make_llm` in the specific agent module (each agent imports it by name), e.g. `monkeypatch.setattr(src.agents.extraction, "make_llm", ...)`.

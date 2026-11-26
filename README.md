@@ -33,18 +33,18 @@ flowchart LR
 
 ## Setup
 
-Requires Python 3.11+ and an Anthropic API key.
+Requires Python 3.11+ and an API key for an LLM provider (Anthropic, DeepSeek, OpenRouter, …).
 
 ```bash
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env      # fill in ANTHROPIC_API_KEY
+cp .env.example .env      # fill in LLM_PROVIDER, LLM_API_KEY, SMTP_PASSWORD, GITHUB_TOKEN
 ```
 
 Or with Docker (single container, profiles persisted in `./data`):
 
 ```bash
-cp .env.example .env      # fill in ANTHROPIC_API_KEY
+cp .env.example .env      # same file and keys as above
 docker compose up --build
 ```
 

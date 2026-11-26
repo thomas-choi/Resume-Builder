@@ -20,7 +20,7 @@
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # then fill in ANTHROPIC_API_KEY (and optionally GITHUB_TOKEN)
+cp .env.example .env   # then fill in the REQUIRED block: LLM_PROVIDER, LLM_API_KEY, SMTP_PASSWORD, GITHUB_TOKEN
 ```
 
 Review UI (optional locally — the API runs without it):
@@ -33,10 +33,15 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 
 ## Environment variables
 
+`.env.example` is the **single template** for local dev and the cloud VM (the
+former `.env.prod.example` was merged into it on 2026-11-24). It lists every key
+`src/config.py` reads plus the four Docker-only keys; values that differ on the
+VM carry a `# VM:` hint. `tests/unit/test_config.py` fails if the template and
+`src/config.py` drift apart.
+
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` | yes* | — | LLM calls with the default `anthropic` provider |
-| `GITHUB_TOKEN` | no | — | **Fallback** token, used only when a request supplies no `github_token` (see API-REFERENCE.md → `POST /ingest`). Raises GitHub API rate limits **and** unlocks richer contribution data for `github_username` ingestion: with a token the client uses GraphQL `repositoriesContributedTo` (all-time, with description/language/stars) plus per-repo commit counts; without one it falls back to the REST merged-PR search. If the token belongs to **the very username being ingested** it additionally unlocks private org memberships and private repos (see "GitHub coverage" below); for any other username those endpoints are never used |
+| `GITHUB_TOKEN` | yes† | — | **Fallback** token, used only when a request supplies no `github_token` (see API-REFERENCE.md → `POST /ingest`). Raises GitHub API rate limits **and** unlocks richer contribution data for `github_username` ingestion: with a token the client uses GraphQL `repositoriesContributedTo` (all-time, with description/language/stars) plus per-repo commit counts; without one it falls back to the REST merged-PR search. If the token belongs to **the very username being ingested** it additionally unlocks private org memberships and private repos (see "GitHub coverage" below); for any other username those endpoints are never used |
 | `GITHUB_INCLUDE_CONTRIBUTIONS` | no | `true` | Kill switch for the extra search/GraphQL calls that find contributions to repos the user doesn't own. `false` → the source document degrades to owned + organization repos only |
 | `GITHUB_MAX_EXTERNAL_REPOS` | no | `15` | How many external (contributed-to) repos to keep, ranked by contribution volume (merged PRs + commits), not recency |
 | `GITHUB_INCLUDE_PRIVATE` | no | `true` | Whether private repos are ingested on the self-token path. Their names, descriptions and README excerpts then reach the extraction LLM and are stored under `data/sources/`. `false` → public repos only, while private **org membership** is still discovered |
@@ -44,11 +49,14 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 | `GITHUB_MAX_ORG_REPOS` | no | `20` | How many organization/collaborator repos to render, newest contribution first. Each organization keeps at least one repo before recency fills the rest, so an old employer is not evicted by a busy current one |
 | `GITHUB_REPOS_PER_EXTRACTION` | no | `10` | How many repos go into one extraction call for a GitHub source. Lower = more calls but less risk of the model truncating (or omitting) its structured output; raise it only if extraction is reliably clean and you want fewer calls |
 | `LLM_PROVIDER` | no | `anthropic` | Provider switch (same method as FUND `get_llm`): `anthropic`, `openai`, `google`, `nvidia`, `llamacpp`, `deepseek`, `openrouter`. Non-Anthropic providers need their `langchain-*` package installed and `*_MODEL` vars set to that provider's model ids. Packages for `anthropic`, `openai`, `google`, `nvidia`, `llamacpp` and `deepseek` (`langchain-deepseek`) ship in `requirements.txt` — and therefore in the Docker image; only `openrouter` (`langchain_openrouter`, imported by `src/agents/llm.py`) needs a manual `pip install` and a rebuild. For `deepseek` the factory disables thinking mode per request — DeepSeek thinking models reject the forced tool call that structured output requires. |
-| `LLM_API_KEY` | no | falls back to `ANTHROPIC_API_KEY` | Provider API key (*required if `LLM_PROVIDER` isn't `anthropic`) |
+| `LLM_API_KEY` | yes | — | The API key for whichever `LLM_PROVIDER` is selected — the one key variable for every provider. `ANTHROPIC_API_KEY` is **no longer read** (removed 2026-11-24); rename it to `LLM_API_KEY` in an existing `.env`. Only `llamacpp` runs without it |
 | `LLM_TEMPERATURE` | no | unset | Sampling temperature; leave unset for current Claude models (they reject non-default sampling params). For local/OSS providers set ~`0.2` — low temperature keeps the extraction and validation stages factual, which the anti-fabrication gate depends on |
 | `LLM_MAX_TOKENS` | no | `8000` | Default output token cap per LLM call |
 | `LLM_BASE_URL` | no | — | Provider base URL override (e.g. local llama.cpp) |
 | `LLM_STREAM_TIMEOUT_S` | no | `90` | Max seconds of provider-client inactivity before abort. Raise to `300` for local llama.cpp — an 8k-token synthesis output on local hardware can legitimately exceed 90 s |
+| `LLM_MAX_RETRIES` | no | `3` | Retries per LLM call on a transient provider failure (rate limit, timeout, 5xx) before falling back to extraction's per-batch/per-repo isolation (Phase 9.b). Provider-agnostic — applies to whichever `LLM_PROVIDER` is configured |
+| `LLM_RETRY_BASE_DELAY_S` | no | `2` | Initial backoff delay; doubles each retry (jittered), capped at `LLM_RETRY_MAX_DELAY_S` |
+| `LLM_RETRY_MAX_DELAY_S` | no | `30` | Backoff cap |
 | `EXTRACTION_MODEL` | no | `claude-haiku-4-5-20251001` | Per-source extraction model |
 | `SYNTHESIS_MODEL` | no | `claude-sonnet-5` | Profile synthesis model |
 | `TAILORING_MODEL` | no | `claude-sonnet-5` | Job analysis + CV tailoring model |
@@ -58,10 +66,9 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 | `REVIEW_AGENT_ENABLED` | no | `true` | Whether to write that brief at all. `false` → the run still pauses and still lists every flagged item, it just arrives without prose (one fewer LLM call per paused run) |
 | `REVIEW_MAX_TOOL_ITERATIONS` | no | `4` | Bound on the review agent's tool-calling loop (it loads skill bodies on demand). Exhausting it yields no brief rather than looping |
 | `API_PORT` | no | `8000` | Port uvicorn binds **and** `docker compose` publishes. Honored via the Docker `CMD`/Compose port mapping (not read by Python), with precedence `API_PORT` > `$PORT` (cloud convention — Cloud Run/Heroku/Railway inject it) > `8000`. Running uvicorn directly? pass `--port` yourself |
-| `IMAGE_REPO` | no | `thomaschoi/resume-builder` | **Cloud deploy only.** Docker Hub repository `docker-compose.prod.yml` pulls from. Not read by Python — Compose interpolates it from the VM's `.env` (see [Cloud deployment](#cloud-deployment-docker-hub--vm)) |
-| `IMAGE_TAG` | no | `latest` | **Cloud deploy only.** Image tag to run. Pin it to a git short SHA (what `scripts/build_and_push.sh` tags) to roll back a bad release |
-| `UI_PORT` | no | `5173` | **Dev-only** port the Vite dev server (`npm run dev`) listens on — a frontend shell var read by `vite.config.ts`, not part of the backend `.env`. No effect in production (the API serves the built UI on `API_PORT`). Change it and you must add its origin to `AUTH_ALLOWED_ORIGINS` |
-| `HOST_UID` | no | owner of `DATA_DIR` mount | **Docker only.** Forces the uid the container process drops to (read by `docker-entrypoint.sh`, not Python). Unset → auto-detected from the `./data` mount's owner so bind-mounted files are host-owned, not root. `0` → runs as root |
+| `IMAGE_REPO` | no | `thomaschoi/resume-builder` | **Docker only.** Image repository `docker-compose.yml` names: the VM pulls it, a local `docker compose up --build` tags its build with it. Not read by Python — Compose interpolates it from `.env` (see [Cloud deployment](#cloud-deployment-docker-hub--vm)) |
+| `IMAGE_TAG` | no | `latest` | **Docker only.** Image tag to run. Pin it to a git short SHA (what `scripts/build_and_push.sh` tags) to roll back a bad release |
+| `HOST_UID` | no | owner of `DATA_DIR` mount | **Docker only.** Forces the uid the container process drops to (passed explicitly by `docker-compose.yml`, read by `docker-entrypoint.sh`, not Python). Unset → auto-detected from the `./data` mount's owner so bind-mounted files are host-owned, not root. `0` → runs as root |
 | `HOST_GID` | no | owner of `DATA_DIR` mount | **Docker only.** Gid paired with `HOST_UID` (defaults to `HOST_UID` when only the uid is set) |
 | `FRONTEND_DIR` | no | `./frontend/dist` | Built review UI, served at `/`. Absent → `/` redirects to `/docs` and the API is unaffected |
 | `DATA_DIR` | no | `./data` | Root of the versioned JSON profile store |
@@ -78,7 +85,7 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 | `EMAIL_BACKEND` | no | `file` | Mail delivery (Phase 7). **Currently dormant** — see the password-auth note below; retained for when verification returns. `file` drops a complete `.eml` in the outbox (see below); `console` logs the code/link; `smtp` sends for real |
 | `EMAIL_FROM` | no | `no-reply@localhost` | `From:` address on auth mail |
 | `EMAIL_OUTBOX_DIR` | no | `./data/auth/outbox` | Where the `file` backend writes `.eml` files |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_STARTTLS` / `SMTP_TIMEOUT_S` | no | — / `587` / — / — / `true` / `10` | `smtp` backend only; a login is sent only when `SMTP_USER` is set. Credentials via `.env`, never committed |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_STARTTLS` / `SMTP_TIMEOUT_S` | `SMTP_PASSWORD` yes†, rest no | — / `587` / — / — / `true` / `10` | `smtp` backend only; a login is sent only when `SMTP_USER` is set. Credentials via `.env`, never committed |
 | `AUTH_VERIFY_METHOD` | no | `code` | `code` (6-digit OTP typed back) or `link` (magic link) |
 | `VERIFY_CODE_LENGTH` | no | `6` | Digits in the OTP |
 | `AUTH_MAX_CODE_ATTEMPTS` | no | `5` | Wrong-code tries before a challenge is burned |
@@ -91,6 +98,10 @@ npm run build      # writes frontend/dist, which the API serves at "/"
 | `SESSION_TTL_S` | no | `1209600` | Session lifetime (14 days), sliding on use |
 | `SIGNUP_TTL_S` / `SIGNIN_TTL_S` | no | `1800` / `900` | Sign-up / sign-in challenge lifetimes |
 | `AUTH_MAX_SENDS_PER_HOUR` | no | `5` | Challenges emailed per address per hour (mailbomb / code-farming bound) |
+
+† Not enforced by the code (ingestion runs unauthenticated without `GITHUB_TOKEN`;
+mail needs SMTP only with `EMAIL_BACKEND=smtp`), but always set in this project's
+`.env`/`.env.prod` — the template lists them in its REQUIRED block.
 
 > **Enforcement is on (Phase 7.d).** With `AUTH_ENABLED=true` every business
 > route (`/ingest`, `/profile/*`, `/tailor*`, `/document/*`) requires a valid
@@ -270,6 +281,13 @@ docker compose up --build
 # server listens on 0.0.0.0:8000 — API *and* review UI
 # the built image and running container are both named `resume-builder`
 ```
+
+`docker-compose.yml` is the **same file the VM runs**: it has `build: .` for this
+local path and `image: ${IMAGE_REPO}:${IMAGE_TAG}` for the VM, so the local build
+is tagged `thomaschoi/resume-builder:latest`. `pull_policy: missing` keeps a
+plain `docker compose up` from replacing your local build with the Docker Hub
+image. `UI_PORT`/`UI_HOST`/`API_URL` are **not** `.env` keys: they are shell
+variables for `npm run dev` only (see "Review UI dev server" below).
 
 The Compose file bind-mounts both `./data` (the profile store) and `./logs`
 into the container. Because `LOG_FILE` is relative and the container's workdir
@@ -464,8 +482,8 @@ used here). If `ops` cannot use `sudo`, have an admin run the two `sudo` lines.
 **The production env file**, on the workstation:
 
 ```bash
-cp .env.prod.example .env.prod
-$EDITOR .env.prod    # ANTHROPIC_API_KEY, SMTP_*, and verify PUBLIC_HOST
+cp .env.example .env.prod
+$EDITOR .env.prod    # REQUIRED block + apply every `# VM:` hint (PUBLIC_HOST, EMAIL_BACKEND=smtp, models…)
 ```
 
 `.env.prod` is gitignored — it holds the API key and the SMTP password. Read the
@@ -500,8 +518,8 @@ scripts/deploy_to_vm.sh
 ```
 
 It creates `~/projects/ResumeBuilder/{data,logs}` on the VM, copies
-`docker-compose.prod.yml` there **as `docker-compose.yml`** (so the operator
-runs a plain `docker compose up -d` with no `-f` flag) and `.env.prod` as
+`docker-compose.yml` there — the same file used locally; its `build: .` is
+never exercised on the VM, which has no source tree and only pulls and `.env.prod` as
 `.env`, then `chmod 600`s it. Because the VM uses password auth, ssh prompts —
 the script multiplexes one connection, so the password is typed once.
 
@@ -514,7 +532,7 @@ The equivalent by hand, if you would rather not use the script:
 
 ```bash
 ssh ops@143.198.153.31 'mkdir -p ~/projects/ResumeBuilder/{data,logs}'
-scp docker-compose.prod.yml ops@143.198.153.31:projects/ResumeBuilder/docker-compose.yml
+scp docker-compose.yml     ops@143.198.153.31:projects/ResumeBuilder/docker-compose.yml
 scp .env.prod               ops@143.198.153.31:projects/ResumeBuilder/.env
 ssh ops@143.198.153.31 'chmod 600 ~/projects/ResumeBuilder/.env'
 ```
@@ -730,7 +748,7 @@ VALIDATION_MODEL=qwen3.6-35b-a3b
 
 ```bash
 pytest tests/unit/ -v        # unit tests — no network, all LLMs mocked
-pytest -m integration        # end-to-end against real Anthropic API (needs ANTHROPIC_API_KEY)
+pytest -m integration        # end-to-end against real Anthropic API (needs LLM_API_KEY, LLM_PROVIDER=anthropic)
 cd frontend && npm test      # review UI — vitest + Testing Library, jsdom, fetch mocked
 ```
 
@@ -823,8 +841,24 @@ and its inputs/outputs are archived under `DATA_DIR`:
 | `data/sources/{run_id}/github/github.raw.json` | The GitHub document exactly as fetched, written **only** when repos were dropped. The audit trail of what GitHub really returned must survive the pruning |
 | `data/sources/{run_id}/linkedin/linkedin-summary.txt` | The `free_text` input (LinkedIn summary path) |
 | `data/sources/{run_id}/linkedin/<original-name>` | Uploaded LinkedIn data export (`.zip` / `.csv`), saved **before** parsing |
-| `data/sources/{run_id}/manifest.json` | Index of inputs (category, filename, size, sha256) linked to `profile_id`/`version` |
+| `data/sources/{run_id}/manifest.json` | Index of inputs (category, filename, size, sha256) linked to `profile_id`/`version`. Carries `"retried_from": "<run_id>"` when this run is a `POST /ingest/{run_id}/retry` replay of another run's archive |
 | `data/output/{run_id}/output.json` | Copy of the synthesized profile |
+
+**Recovering from a failed run (Phase 9).** Raw inputs are archived **before**
+the ingestion graph runs, so a run that fails entirely (a `500` from
+`POST /ingest`, most often an LLM-provider outage) still leaves everything
+needed to retry on disk. Once the provider is back:
+
+```bash
+curl -X POST localhost:8000/ingest/$FAILED_RUN_ID/retry
+```
+
+This replays the archived CV/GitHub/LinkedIn/free-text sources from
+`$FAILED_RUN_ID`'s own archive without re-uploading or re-fetching anything —
+in particular, no new GitHub token or rate-limit spend. The retry gets its own
+new `run_id` (its manifest records `retried_from`); the failed run's archive is
+left untouched. A transient blip within a single call is instead absorbed by
+the `LLM_MAX_RETRIES` backoff above and never surfaces as a failed run at all.
 
 Each `POST /tailor` execution is likewise tagged with a `tailor_id`:
 

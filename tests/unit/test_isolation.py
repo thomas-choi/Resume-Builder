@@ -7,6 +7,7 @@ the checkpointer ``thread_id`` and the logs — are isolated too.
 """
 
 import logging
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,7 +23,7 @@ from src.models.schemas import (
     ValidationResult,
 )
 from src.agents import job_analysis, review, tailoring, tailoring_graph, validation
-from src.utils import auth_store, document_store, profile_store
+from src.utils import auth_store, document_store, profile_store, run_store
 
 
 @pytest.fixture
@@ -127,6 +128,20 @@ def test_cross_account_document_and_review_are_404(app_client, two_accounts, sam
     _cookie(app_client, b_cookie)
     assert app_client.get("/document/b-tailor").status_code == 200
     assert app_client.get("/tailor/b-tailor/review").status_code == 200
+
+
+def test_cross_account_ingest_retry_is_404(app_client, two_accounts):
+    """PLAN.md Phase 9.c: a run_id lives under the owner's root, so requesting
+    another account's failed run for retry is a 404, the same as an unknown one."""
+    a_cookie, _ = two_accounts
+    run_store.write_manifest(
+        "b@example.com",
+        "b-run",
+        [run_store.source_entry("cv", Path("/does/not/matter"), b"x")],
+    )
+
+    _cookie(app_client, a_cookie)
+    assert app_client.post("/ingest/b-run/retry").status_code == 404
 
 
 def test_traversal_ids_are_rejected_before_disk(app_client, two_accounts):

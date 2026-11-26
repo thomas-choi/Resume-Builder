@@ -174,6 +174,7 @@ def add_source_entry(email: str, run_id: str, entry: dict) -> None:
         [*manifest.get("sources", []), entry],
         profile_id=manifest.get("profile_id"),
         version=manifest.get("version"),
+        retried_from=manifest.get("retried_from"),
     )
 
 
@@ -183,6 +184,7 @@ def write_manifest(
     entries: list[dict],
     profile_id: str | None = None,
     version: int | None = None,
+    retried_from: str | None = None,
 ) -> Path:
     """Write (or overwrite) ``sources/{run_id}/manifest.json``.
 
@@ -191,6 +193,8 @@ def write_manifest(
         entries: Manifest entries, one per archived input (see :func:`source_entry`).
         profile_id: The produced profile id, once known (``None`` before synthesis).
         version: The produced profile version, once known.
+        retried_from: The failed run's ``run_id`` this run replayed archived
+            sources from, or ``None`` for an ordinary (non-retry) run.
 
     Returns:
         The manifest path.
@@ -204,6 +208,8 @@ def write_manifest(
         "version": version,
         "sources": entries,
     }
+    if retried_from is not None:
+        manifest["retried_from"] = retried_from
     path = run_dir / _MANIFEST_NAME
     path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return path
@@ -233,6 +239,7 @@ def link_profile(email: str, run_id: str, profile_id: str, version: int) -> None
         manifest.get("sources", []),
         profile_id=profile_id,
         version=version,
+        retried_from=manifest.get("retried_from"),
     )
 
 

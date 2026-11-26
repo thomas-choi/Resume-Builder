@@ -1,6 +1,8 @@
 """REST + SSE routes for the resume builder API."""
 
 import asyncio
+import json
+import logging
 import re
 import uuid
 from functools import partial
@@ -23,6 +25,8 @@ from src.tools.linkedin_export import read_linkedin_export
 from src.tools.pdf_reader import read_pdf
 from src.utils import auth_store, document_store, profile_store, run_store
 from src.utils.logging_setup import set_run_id, set_user
+
+logger = logging.getLogger(__name__)
 
 # Business routes — every one requires a resolved session (§14.8). The router
 # carries the dependency so a route *added later* is protected unless someone
@@ -144,6 +148,58 @@ def _load_linkedin_export(
     return doc, run_store.source_entry("linkedin", stored, data, source_id=doc.id)
 
 
+def _load_archived_sources(email: str, run_id: str, manifest: dict) -> list[SourceDocument]:
+    """Reconstruct SourceDocuments from one run's already-archived raw inputs.
+
+    Used by the retry path (`POST /ingest/{run_id}/retry`, PLAN.md Phase 9.c):
+    a run that failed extraction entirely already has every raw input on disk
+    under `sources/{run_id}/` (§9.a — archived *before* the graph runs), so a
+    retry replays those bytes through the same per-format readers `/ingest`
+    itself uses instead of asking the caller to re-upload a CV or re-fetch
+    GitHub (re-spending a token and rate limit for data that hasn't changed).
+
+    An entry whose file went missing from disk is skipped with a warning
+    rather than failing the whole retry — the other sources may still be
+    replayable.
+    """
+    sources: list[SourceDocument] = []
+    for entry in manifest.get("sources", []):
+        stored_path = entry.get("stored_path")
+        if not stored_path:
+            continue
+        path = Path(stored_path)
+        if not path.exists():
+            logger.warning(
+                "retry[%s]: archived source missing on disk, skipped: %s", run_id, path
+            )
+            continue
+        category = entry.get("category")
+        suffix = path.suffix.lower()
+        if category == "cv" and suffix == ".docx":
+            doc = read_docx(path)
+        elif category == "cv" and suffix == ".pdf":
+            doc = read_pdf(path)
+        elif category == "github" and suffix == ".json":
+            doc = SourceDocument.model_validate(
+                json.loads(path.read_text(encoding="utf-8"))
+            )
+        elif category == "linkedin" and suffix == ".txt":
+            doc = free_text_source(path.read_text(encoding="utf-8"))
+        elif category == "linkedin" and suffix in (".zip", ".csv"):
+            doc = read_linkedin_export(path)
+        else:
+            logger.warning(
+                "retry[%s]: unrecognized archived source (category=%r, %s), skipped",
+                run_id,
+                category,
+                path,
+            )
+            continue
+        doc.stored_path = str(path)
+        sources.append(doc)
+    return sources
+
+
 def _warning_text(error: dict) -> str:
     """One skipped item, as a single line for the SSE `warning` stream."""
     subject = error.get("repo") or error.get("source") or "source"
@@ -250,6 +306,18 @@ async def ingest(
 
     run_store.write_manifest(email, run_id, manifest_entries)
 
+    return await _run_ingestion(email, run_id, sources, profile_id)
+
+
+async def _run_ingestion(
+    email: str, run_id: str, sources: list[SourceDocument], profile_id: str | None
+) -> dict:
+    """Stream the ingestion graph over `sources` and shape the `/ingest` response.
+
+    Shared by `POST /ingest` (fresh sources) and `POST /ingest/{run_id}/retry`
+    (sources replayed from a previous run's archive, PLAN.md Phase 9.c) so both
+    endpoints get identical SSE progress events and error handling.
+    """
     queue = jobs.create(run_id, auth_store.uid(email))
     loop = asyncio.get_running_loop()
 
@@ -296,6 +364,54 @@ async def ingest(
         "source_errors": state.get("source_errors") or [],
         "profile": profile.model_dump(),
     }
+
+
+@router.post("/ingest/{run_id}/retry")
+async def retry_ingest(
+    run_id: str,
+    job_id: str | None = Form(default=None),
+    profile_id: str | None = Form(default=None),
+    user: User = Depends(current_user),
+) -> dict:
+    """Re-run extraction/synthesis over a failed run's already-archived sources.
+
+    For an extended LLM-provider outage (PLAN.md Phase 9): once a `/ingest` call
+    has failed, the raw inputs it collected (an uploaded CV, a fetched GitHub
+    profile, pasted free text) are already archived under
+    `sources/{run_id}/` — this replays exactly those bytes through the same
+    per-format readers `/ingest` uses, so recovering from a resolved outage
+    needs no re-upload and no re-fetch (no new GitHub token, no extra rate-limit
+    spend). It is not for reprocessing a run that already produced a profile —
+    that's the existing partial-success path (`source_errors` on the original
+    response).
+
+    `run_id` is the failed run to retry; a new run_id is minted for this
+    attempt's own manifest/output (or pass `job_id` to choose one, same as
+    `/ingest`), linked back to the original via `retried_from` so the failed
+    attempt's own archive is never overwritten. Pass `profile_id` to direct the
+    result into a specific profile, same semantics as `/ingest`.
+    """
+    email = user.email
+    manifest = run_store.load_manifest(email, run_id)
+    if manifest is None:
+        raise HTTPException(404, f"no such run {run_id}")
+    if profile_id is not None:
+        profile_id = _validate_profile_id(profile_id)
+
+    sources = _load_archived_sources(email, run_id, manifest)
+    if not sources:
+        raise HTTPException(
+            400, f"run {run_id} has no archived sources left to retry"
+        )
+
+    new_run_id = job_id or uuid.uuid4().hex[:12]
+    set_run_id(new_run_id)
+    set_user(auth_store.uid(email))
+    run_store.write_manifest(
+        email, new_run_id, manifest.get("sources", []), retried_from=run_id
+    )
+
+    return await _run_ingestion(email, new_run_id, sources, profile_id)
 
 
 @router.get("/ingest/{job_id}/events")

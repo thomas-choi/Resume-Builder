@@ -19,7 +19,7 @@ from src.models.schemas import (
     ValidationFlag,
     ValidationResult,
 )
-from src.utils import document_store, profile_store
+from src.utils import document_store, profile_store, run_store
 from tests.conftest import build_linkedin_export_zip, build_sample_docx
 
 
@@ -58,6 +58,19 @@ class FakeIngestionGraph:
         yield {"extract_source": self.extract_state}
         yield {"synthesize_profile": {}}
         yield {"store_profile": self.final_state}
+
+
+class FailingIngestionGraph:
+    """A graph whose stream blows up mid-run — an LLM-outage stand-in (Phase 9)."""
+
+    def __init__(self, error_message: str = "provider unavailable"):
+        self.received_state = None
+        self.error_message = error_message
+
+    def stream(self, state, stream_mode=None):
+        self.received_state = state
+        yield {"ingest_sources": {}}
+        raise RuntimeError(self.error_message)
 
 
 class FakeTailoringGraph:
@@ -460,6 +473,96 @@ def test_ingest_rejects_unsafe_profile_id(client, data_dir, monkeypatch, sample_
         client, {"profile_id": "../../etc/passwd"}, sample_profile, monkeypatch
     )
     assert resp.status_code == 400
+
+
+def test_ingest_preserves_archived_sources_when_the_graph_fails(
+    client, data_dir, monkeypatch
+):
+    """PLAN.md Phase 9.a: raw inputs are archived *before* the graph runs, so a
+    total ingestion failure (e.g. an LLM outage) must not lose them."""
+    monkeypatch.setattr(routes, "build_ingestion_graph", lambda: FailingIngestionGraph())
+    monkeypatch.setattr(routes, "fetch_github_profile", _fake_fetch_github())
+
+    resp = client.post(
+        "/ingest",
+        files=[
+            (
+                "cv",
+                (
+                    "resume.docx",
+                    build_sample_docx(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ),
+            )
+        ],
+        data={"job_id": "job-fail", "github_username": "alice"},
+    )
+    assert resp.status_code == 500
+
+    run_dir = _ur() / "sources" / "job-fail"
+    assert (run_dir / "cv" / "resume.docx").exists()
+    assert (run_dir / "github" / "github.json").exists()
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert {e["category"] for e in manifest["sources"]} == {"cv", "github"}
+
+
+def test_ingest_retry_replays_archived_sources_without_refetching_github(
+    client, data_dir, monkeypatch, sample_profile
+):
+    """PLAN.md Phase 9.c: once the provider recovers, retry from the archive —
+    no re-upload, no re-fetch (and so no extra GitHub token/rate-limit spend)."""
+    monkeypatch.setattr(routes, "build_ingestion_graph", lambda: FailingIngestionGraph())
+    fetch_calls: list[dict] = []
+    monkeypatch.setattr(routes, "fetch_github_profile", _fake_fetch_github(fetch_calls))
+
+    failed = client.post(
+        "/ingest",
+        files=[
+            (
+                "cv",
+                (
+                    "resume.docx",
+                    build_sample_docx(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ),
+            )
+        ],
+        data={"job_id": "job-retry-src", "github_username": "alice"},
+    )
+    assert failed.status_code == 500
+    assert len(fetch_calls) == 1
+
+    final_state = {"profile": sample_profile, "profile_id": "abc123", "version": 1}
+    fake_graph = FakeIngestionGraph(final_state)
+    monkeypatch.setattr(routes, "build_ingestion_graph", lambda: fake_graph)
+
+    resp = client.post(
+        "/ingest/job-retry-src/retry", data={"job_id": "job-retry-2"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["run_id"] == "job-retry-2"
+    assert body["profile_id"] == "abc123"
+
+    # fetch_github_profile was never called again — the archived github.json
+    # from the failed run was replayed instead.
+    assert len(fetch_calls) == 1
+    categories = {s.source_type for s in fake_graph.received_state["sources"]}
+    assert categories == {"cv_docx", "github"}
+
+    new_manifest = json.loads(
+        (_ur() / "sources" / "job-retry-2" / "manifest.json").read_text()
+    )
+    assert new_manifest["retried_from"] == "job-retry-src"
+
+
+def test_ingest_retry_404s_for_an_unknown_run(client):
+    assert client.post("/ingest/does-not-exist/retry").status_code == 404
+
+
+def test_ingest_retry_400s_when_nothing_is_archived_to_replay(client, data_dir):
+    run_store.write_manifest(SINGLE_EMAIL, "empty-run", [])
+    assert client.post("/ingest/empty-run/retry").status_code == 400
 
 
 def test_profile_get_put_roundtrip(client, sample_profile):

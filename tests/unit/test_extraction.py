@@ -97,6 +97,64 @@ def test_prose_source_gets_no_structured_block(monkeypatch):
     assert "STRUCTURED FIELDS" not in fake.calls[0][1][1]
 
 
+class RateLimitError(Exception):
+    """Stands in for a provider SDK's rate-limit exception (matched by name)."""
+
+
+def test_extract_one_retries_a_transient_failure_then_succeeds(monkeypatch):
+    monkeypatch.setattr(config, "LLM_MAX_RETRIES", 3)
+    monkeypatch.setattr("src.utils.llm_retry.time.sleep", lambda s: None)
+    attempts = {"n": 0}
+
+    def flaky(messages):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise RateLimitError("rate limited")
+        return SourceExtraction(name="Alice Smith")
+
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: FakeLLM(flaky))
+
+    result = extraction.extract_one(_doc()).extraction
+
+    assert result.name == "Alice Smith"
+    assert attempts["n"] == 3
+
+
+def test_extract_one_gives_up_after_max_retries(monkeypatch):
+    monkeypatch.setattr(config, "LLM_MAX_RETRIES", 2)
+    monkeypatch.setattr("src.utils.llm_retry.time.sleep", lambda s: None)
+    attempts = {"n": 0}
+
+    def always_down(messages):
+        attempts["n"] += 1
+        raise RateLimitError("still down")
+
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: FakeLLM(always_down))
+
+    with pytest.raises(RateLimitError):
+        extraction.extract_one(_doc())
+    assert attempts["n"] == 3  # 1 initial attempt + 2 retries
+
+
+def test_extract_one_does_not_retry_non_retryable_errors(monkeypatch):
+    monkeypatch.setattr(config, "LLM_MAX_RETRIES", 3)
+    monkeypatch.setattr(
+        "src.utils.llm_retry.time.sleep",
+        lambda s: pytest.fail("a non-retryable error must not sleep/retry"),
+    )
+    attempts = {"n": 0}
+
+    def bad_request(messages):
+        attempts["n"] += 1
+        raise ValueError("bad request")
+
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: FakeLLM(bad_request))
+
+    with pytest.raises(ValueError, match="bad request"):
+        extraction.extract_one(_doc())
+    assert attempts["n"] == 1
+
+
 def _github_payload() -> dict:
     """30 repos as the GitHub extractor emits them — 3 with no description."""
     projects = [
@@ -358,6 +416,50 @@ def test_failed_batch_isolates_to_the_offending_repo(monkeypatch, caplog):
     assert "alice/repo-5" in result.pruned_text
     assert "## Owned repositories" in result.pruned_text
     assert "retrying its 3 repos one at a time" in caplog.text
+
+
+def test_batch_retries_a_transient_failure_before_isolating_the_repo(monkeypatch, caplog):
+    """A transient (retryable) failure still falls through to the existing
+    batch-split/per-repo isolation once retries are exhausted — the two layers
+    of resilience compose rather than conflict."""
+    monkeypatch.setattr(config, "GITHUB_TOKEN", None)
+    monkeypatch.setattr(config, "GITHUB_INCLUDE_CONTRIBUTIONS", False)
+    monkeypatch.setattr(config, "GITHUB_REPOS_PER_EXTRACTION", 3)
+    monkeypatch.setattr(config, "LLM_MAX_RETRIES", 1)
+    monkeypatch.setattr("src.utils.llm_retry.time.sleep", lambda s: None)
+    call_count = {"n": 0}
+
+    def respond(messages):
+        prompt = messages[1][1]
+        if "alice/repo-4\n" in prompt:
+            call_count["n"] += 1
+            raise RateLimitError("rate limited")
+        names = [f"alice/repo-{i}" for i in range(6) if f"alice/repo-{i}\n" in prompt]
+        return SourceExtraction(
+            name="Alice Smith",
+            projects=[
+                Project(name=n, description="d", source="WRONG") for n in names
+            ],
+        )
+
+    fake = FakeLLM(respond)
+    monkeypatch.setattr(extraction, "make_llm", lambda model, **kw: fake)
+
+    with caplog.at_level(logging.WARNING):
+        result = extraction.extract_one(_github_doc_with_repos(6))
+
+    assert [p.name for p in result.extraction.projects] == [
+        "alice/repo-0",
+        "alice/repo-1",
+        "alice/repo-2",
+        "alice/repo-3",
+        "alice/repo-5",
+    ]
+    # Batch attempt (1 + 1 retry) then the isolated per-repo attempt (1 + 1 retry).
+    assert call_count["n"] == 4
+    assert result.errors == [
+        {"source": "github:alice", "repo": "alice/repo-4", "reason": "rate limited"}
+    ]
 
 
 def test_github_extraction_raises_only_when_every_repo_fails(monkeypatch):

@@ -112,6 +112,40 @@ The queue is discarded after `done`. `warning` is advisory — every item it
 reports also comes back in `source_errors` on the `POST /ingest` response, so a
 client that misses the stream loses nothing.
 
+## POST /ingest/{run_id}/retry
+
+**Phase 9 (2026-07-24).** Re-runs extraction/synthesis over a **previous run's
+already-archived raw sources** — no re-upload, no re-fetch from GitHub. For
+recovering a run that failed entirely (e.g. the extraction LLM provider was
+down): `POST /ingest` already archives every raw input under
+`data/sources/{run_id}/` **before** the graph runs, so a total failure never
+loses them. This endpoint replays exactly those bytes through the same
+per-format readers `/ingest` uses.
+
+`run_id` (path) is the **failed** run to retry. Not for reprocessing a run that
+already produced a profile — that's the existing partial-success path
+(`source_errors` on the original `/ingest` response).
+
+**Request:** `multipart/form-data` (or an empty body — everything is optional)
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `job_id` | text | no | Client-generated id for this retry attempt's own `run_id`/SSE progress, same semantics as `POST /ingest`. Server generates one if omitted. |
+| `profile_id` | text | no | Same semantics as `POST /ingest`. |
+
+Unknown or another account's `run_id` → 404 (identical to a `run_id` that never
+existed). A `run_id` whose archived files are all missing from disk → 400.
+
+**Response 200:** identical shape to `POST /ingest`'s. The `run_id` in the
+response is the **new** attempt's id, not the one being retried; its manifest
+(`data/sources/{run_id}/manifest.json`) records `"retried_from": "<original
+run_id>"` so the failed attempt's own archive is preserved and linked, never
+overwritten.
+
+```bash
+curl -X POST localhost:8000/ingest/job-a1b2c3/retry
+```
+
 ## GET /profiles
 
 Lists the signed-in user's profiles, newest first, for the header profile
@@ -612,6 +646,11 @@ that arrives in Phase 4.
 > never archived, never written to `manifest.json`, and never logged. No
 > response field changed; same-named uploads are now archived and identified
 > distinctly (`CV.docx` / `CV-2.docx`) instead of overwriting each other.
+
+> **Env/compose consolidation (2026-11-24) — no API change.** `.env.prod.example`
+> and `docker-compose.prod.yml` were merged into `.env.example` and
+> `docker-compose.yml`, and `ANTHROPIC_API_KEY` was folded into `LLM_API_KEY`.
+> Configuration and packaging only; no endpoint, parameter or response changed.
 
 > **Cloud deployment (2026-07-23) — no API change.** Shipping the container to a
 > cloud VM via Docker Hub adds packaging and runbook artifacts only

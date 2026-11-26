@@ -6,7 +6,7 @@
 # deployment").
 #
 # What gets copied, and nothing else:
-#   docker-compose.prod.yml  ->  <remote>/docker-compose.yml
+#   docker-compose.yml       ->  <remote>/docker-compose.yml
 #   .env.prod                ->  <remote>/.env            (chmod 600)
 #
 # The source tree is NOT copied: it is already baked into the image on Docker
@@ -29,8 +29,8 @@ ENV_FILE="${ENV_FILE:-.env.prod}"
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "error: $ENV_FILE not found." >&2
-  echo "       cp .env.prod.example $ENV_FILE, then fill in ANTHROPIC_API_KEY," >&2
-  echo "       SMTP_PASSWORD, and check PUBLIC_HOST/SESSION_COOKIE_SECURE." >&2
+  echo "       cp .env.example $ENV_FILE, fill in LLM_API_KEY, GITHUB_TOKEN," >&2
+  echo "       SMTP_PASSWORD, and apply every `# VM:` hint in it." >&2
   exit 1
 fi
 
@@ -49,8 +49,8 @@ trap cleanup EXIT
 echo "==> $VM_USER@$VM_HOST:~/$REMOTE_DIR  (password prompt follows)"
 ssh "${SSH_OPTS[@]}" "$VM_USER@$VM_HOST" "mkdir -p ~/$REMOTE_DIR/data ~/$REMOTE_DIR/logs"
 
-echo "==> copying docker-compose.prod.yml -> docker-compose.yml"
-scp "${SSH_OPTS[@]}" -q docker-compose.prod.yml "$VM_USER@$VM_HOST:$REMOTE_DIR/docker-compose.yml"
+echo "==> copying docker-compose.yml"
+scp "${SSH_OPTS[@]}" -q docker-compose.yml "$VM_USER@$VM_HOST:$REMOTE_DIR/docker-compose.yml"
 
 echo "==> copying $ENV_FILE -> .env"
 scp "${SSH_OPTS[@]}" -q "$ENV_FILE" "$VM_USER@$VM_HOST:$REMOTE_DIR/.env"

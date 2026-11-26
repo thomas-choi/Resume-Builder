@@ -122,6 +122,17 @@ While an ingest runs you can watch it happen — each step (reading your sources
 extracting facts, merging them into a profile, saving it) reports as it
 finishes, so a long GitHub or LinkedIn ingest is not a blank screen.
 
+**If the whole run fails — say the AI service was briefly down — nothing you
+gave it is lost.** Your CV, your GitHub data and your pasted notes are saved to
+the server the moment you submit them, before any AI processing starts. A
+short outage is retried automatically a few times while the run is in
+progress, so most blips never surface as a failure at all. If the outage
+outlasts those automatic retries and the run does fail, the exact inputs it
+already collected can be reprocessed once the service is back — without you
+re-entering your GitHub username, re-uploading your CV, or re-pasting
+anything — via `POST /ingest/{run_id}/retry` (the `run_id` from the failed
+run's response).
+
 **A finished run empties the form; a failed one does not.** When the profile is
 built, the staged files, the pasted notes, the GitHub token and the
 existing-profile id are cleared, so clicking "Build profile" a second time
@@ -358,6 +369,9 @@ A **Tutorial** tab at the top of the app gives a short, self-contained guide:
 Switch back to **Builder** at any time from the same tab bar.
 
 ---
+
+*Env/compose consolidation (2026-11-24) — no product change.* One `.env.example`
+and one `docker-compose.yml` now serve local and cloud; users see the same app.
 
 *Cloud deployment (2026-07-23) — no product change.* Running the app on a cloud
 VM instead of a laptop changes where it lives, not what it does: the same

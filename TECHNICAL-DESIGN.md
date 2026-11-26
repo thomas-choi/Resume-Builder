@@ -164,6 +164,31 @@ but **each organization keeps at least one repo before recency fills the rest** 
 a straight recency sort dropped two 2021-era employers entirely, and a resume
 needs the breadth of employers more than a fifth repo from the current one.
 
+**Identity → tier → proof**, end to end:
+
+```mermaid
+flowchart TD
+    Start["resolve identity: GET /user"] --> Who{"token identity == ingested username?"}
+    Who -- "yes (self-token)" --> SelfOrgs["GET /user/orgs — sees private memberships"]
+    Who -- "no / no token" --> PubOrgs["GET /users/{u}/orgs — public only"]
+    SelfOrgs --> SelfRepos["GET /user/repos?affiliation=owner,org_member,collaborator (paged)"]
+    PubOrgs --> PubRepos["GET /users/{u}/repos?type=all"]
+    SelfRepos --> Classify
+    PubRepos --> Classify
+    Classify{"repo owner == u?"}
+    Classify -- yes --> Owned["Owned tier"]
+    Classify -- no --> Proven{"already proven by merged-PR search\nor GraphQL commit map?"}
+    Proven -- yes --> OrgTier["Organization / external tier — proof already in hand"]
+    Proven -- no --> Probe["GET /repos/{full}/commits?author={u}\n(capped by GITHUB_MAX_CONTRIBUTION_PROBES)"]
+    Probe --> ProbeResult{"user has a commit?"}
+    ProbeResult -- yes --> OrgTier
+    ProbeResult -- no --> Drop["dropped — access is not contribution"]
+```
+
+A third-party token never reaches the self-token branch (the `GET /user` check
+gates it), so it cannot surface private data; an unproven collaborator repo
+never reaches `OrgTier`, so mere invitation is never rendered as evidence.
+
 ### Batched per-repo GitHub extraction (Phase 5.c, 2026-07-22)
 
 The two-tier resilience of Phase 1.e has a hole exactly where GitHub sits. One
@@ -221,6 +246,33 @@ success is what made this bug expensive to find, so the reporting is part of the
 fix rather than a nicety. Correspondingly, a response with no tool call now logs
 `finish_reason`, usage and a content preview — the old code logged the empty
 `parsing_error` as literally `: None`.
+
+`_extract_github` (`src/agents/extraction.py`) as a state machine — this is the
+failure path the Phase 5.c fix above exists for:
+
+```mermaid
+stateDiagram-v2
+    [*] --> SplitChunks: split_repo_sections(raw_text)
+    SplitChunks --> SingleCall: no repo sections found
+    SingleCall --> [*]: ordinary one-call extraction
+
+    SplitChunks --> BatchExtract: chunks found — batch of GITHUB_REPOS_PER_EXTRACTION
+    BatchExtract --> Merge: batch call succeeds
+    BatchExtract --> RepoRetry: exception (no tool call / parse failure)
+    RepoRetry --> Merge: single-repo call succeeds
+    RepoRetry --> SourceErrors: single-repo call still fails
+    SourceErrors --> Merge: {source, repo, reason} appended; batch continues
+    Merge --> AllFailed: every batch AND every retried repo failed
+    AllFailed --> [*]: raise ValueError — whole source lost
+    Merge --> ArchivePrune: any repo dropped along the way?
+    ArchivePrune --> [*]: render_repo_document(header, kept) → pruned_text
+    Merge --> [*]: nothing dropped — extraction returned as-is
+```
+
+`Merge` also runs `_parse_response` → `_salvage` per call (item-by-item
+validation of experiences/projects/skills) before a batch or single-repo call
+counts as failed at all — see "Two-tier extraction resilience" (§4) for that
+narrower layer, which applies identically to non-GitHub sources.
 
 ### Per-request GitHub token (Phase 5.a, 2026-07-21)
 
@@ -417,6 +469,59 @@ extraction"): both tiers assume the model returned *something* parseable, so
 neither survives a response with no tool call at all. GitHub sources are now
 split into per-repo batches before either tier applies; the two tiers above still
 govern every other source type, and still apply within each batch.
+
+### Transient-failure retry, ahead of both tiers (Phase 9.b, 2026-07-24)
+
+Both tiers above assume `llm.invoke()` returned *some* response — they cannot
+help when the call itself raises (a provider rate limit, timeout, dropped
+connection, or 5xx). With `include_raw=True`, a response that merely parses
+badly never raises (it comes back as `parsing_error` in the returned dict, feeding
+tier 1 above); an exception out of `llm.invoke()` is therefore always a
+transport/provider failure, and worth retrying before either tier gives up on
+the batch/repo/source.
+
+`src/utils/llm_retry.call_with_retry` wraps the single `llm.invoke()` call in
+`extraction._extract_text` with exponential backoff + jitter
+(`LLM_MAX_RETRIES`/`LLM_RETRY_BASE_DELAY_S`/`LLM_RETRY_MAX_DELAY_S`, all
+provider-agnostic — `LLM_PROVIDER` may be anthropic, deepseek, or any other
+supported provider). Retryable exceptions are classified by class name (e.g.
+`RateLimitError`, `APIConnectionError`, `APITimeoutError`,
+`InternalServerError`) or by an HTTP status code in `{429, 500, 502, 503, 504}`,
+never by `isinstance` — each provider SDK has its own exception hierarchy, and
+matching by name/status avoids importing all of them. Once retries are
+exhausted (or the failure isn't classified as retryable — e.g. a 400/401), the
+exception propagates exactly as it did before this phase, into tier 2 above
+(`_extract_github`'s batch-splitting and per-repo isolation, or
+`extract_source`'s source-level net).
+
+### Resume-from-archive: retrying a failed run without re-fetching (Phase 9.c, 2026-07-24)
+
+The retry above absorbs a brief provider blip within one `/ingest` call. An
+**extended** outage exhausts it, and the whole ingestion graph fails — but the
+raw inputs it collected are not lost: `POST /ingest` (`src/api/routes.py`)
+archives every raw source under `data/sources/{run_id}/` **before** the graph
+runs (§3 "Same-named uploads stay distinct" documents the same archive-then-parse
+ordering for CVs; it holds identically for the fetched GitHub document and
+free text), and writes `manifest.json` before the graph runs too. A `500` from
+a failed graph therefore never costs the caller their raw inputs.
+
+`POST /ingest/{run_id}/retry` (`run_id` = the failed run) exploits this: it
+loads that run's `manifest.json`, reconstructs each entry back into a
+`SourceDocument` with the *same* per-format readers `/ingest` itself uses
+(`read_docx`/`read_pdf` for `category=cv`, `SourceDocument.model_validate` over
+the archived JSON for `category=github`, `read_linkedin_export`/
+`free_text_source` for `category=linkedin`), and re-runs
+`build_ingestion_graph()` over the reconstructed sources through the same
+SSE-publishing path `/ingest` uses (factored into a shared
+`_run_ingestion(email, run_id, sources, profile_id)` helper). No GitHub
+re-fetch, no re-upload — and so no new token spend or GitHub rate-limit cost
+for data that has not changed. The retry mints its **own** new `run_id` (its
+manifest records `"retried_from": "<original run_id>"` via a new optional
+parameter on `run_store.write_manifest`) rather than mutating the failed run's
+archive in place, so the failed attempt stays intact and auditable. This is a
+manual, caller-triggered recovery path — there is no background scheduler in
+this app, so an extended outage is recovered by retrying once the provider is
+back, not by automatic polling.
 
 ---
 
@@ -682,7 +787,7 @@ flowchart LR
         SRC["src/ · frontend/ · skills/"]
         BUILD["scripts/build_and_push.sh<br/>docker build --platform linux/amd64"]
         ENVP[".env.prod<br/>(gitignored secrets)"]
-        COMP["docker-compose.prod.yml"]
+        COMP["docker-compose.yml<br/>(same file as local)"]
         SRC --> BUILD
     end
 
@@ -712,10 +817,16 @@ Three decisions this encodes:
   (Compose + `.env`) plus the two bind-mounted state directories. A deploy is
   therefore an image tag change, not a file sync, and the VM cannot drift from
   the built artifact.
-- **`docker-compose.prod.yml` exists separately from `docker-compose.yml`
-  precisely because it has no `build:` key.** The dev file builds from context;
-  a registry-only file is what makes "the VM holds no source" enforceable rather
-  than aspirational.
+- **One `docker-compose.yml` serves both sides** (merged 2026-11-24; the
+  former `docker-compose.prod.yml` was removed). It carries `build: .` *and*
+  `image: ${IMAGE_REPO}:${IMAGE_TAG}`: locally `up --build` builds and tags that
+  image; on the VM there is no build context, so it can only `pull`. "The VM
+  holds no source" is still enforced — by the VM directory, not by a second
+  file. `pull_policy: missing` (not `always`) keeps a local `up` from replacing
+  a local build with the registry copy; the VM refreshes a moving tag through
+  its explicit `docker compose pull` step. Likewise one `.env.example` is the
+  template for both `.env` and `.env.prod`, with `# VM:` hints on the values
+  that differ.
 - **The image tag is the rollback unit.** Every push is tagged with the short
   git SHA alongside the moving `latest`, so reverting is `IMAGE_TAG=<sha>` +
   `up -d` — no rebuild, and no dependence on the workstation's current tree.
@@ -782,7 +893,30 @@ flowchart LR
   salvaged item-by-item and a dead source is skipped rather than failing the run
   — see §4 "Two-tier extraction resilience". Whatever it could not read is
   reported in `source_errors`, and a GitHub document whose repos were dropped
-  yields `pruned_sources` for `store_profile` to apply.
+  yields `pruned_sources` for `store_profile` to apply. Internals (per-source
+  loop, GitHub vs. plain-text branch, item-level salvage):
+
+```mermaid
+flowchart TD
+    Node["extract_source node"] --> Loop["for each source in sources"]
+    Loop --> Type{"source_type == github?"}
+    Type -- yes --> GH["_extract_github: batch + per-repo isolation\n(internals: see §3 'Batched per-repo GitHub extraction')"]
+    Type -- no --> One["_extract_text: one with_structured_output(include_raw=True) call"]
+    GH --> Parse["_parse_response"]
+    One --> Parse
+    Parse --> Clean{"parsed cleanly?"}
+    Clean -- yes --> Kept["extraction kept"]
+    Clean -- no --> Salvage["_salvage: validate experiences/projects/skills\none item at a time"]
+    Salvage --> Any{"any item recovered?"}
+    Any -- yes --> Kept
+    Any -- no --> Failed["raise — this source is unrecoverable"]
+    Kept --> Collect["appended to extractions[]"]
+    Failed --> Errors["logged to source_errors[];\nLoop continues with remaining sources"]
+    Collect --> Loop
+    Errors --> Loop
+    Loop -- "no extractions survived" --> Fatal["extract_source raises — whole run fails"]
+```
+
 - `synthesize_profile` — one Sonnet call merges extractions into a
   `CareerProfile`; dedupe + conflict surfacing happen in the prompt, but
   `raw_source_map` is built **deterministically** from the merged entries'
@@ -833,7 +967,22 @@ flowchart LR
   the letter can only draw on claims that survived the review.
 - `render_document` (Phase 3) — no LLM; renders `.docx`/PDF into
   `data/documents/{tailor_id}/`. Renders nothing when the caller did not ask
-  (`render`) or when the gate blocks it, reporting why in `render_skipped`.
+  (`render`) or when the gate blocks it, reporting why in `render_skipped`. The
+  gate itself (`document.skip_reason`, §9):
+
+```mermaid
+flowchart TD
+    Node["render_document node"] --> Asked{"state.render?"}
+    Asked -- no --> Skip1["documents: [], render_skipped:\n'rendering not requested'"]
+    Asked -- yes --> Reason["document.skip_reason(validation, approved)"]
+    Reason --> Ran{"validation is None?"}
+    Ran -- yes --> Skip2["render_skipped: 'validation did not run'"]
+    Ran -- no --> Needs{"validation.needs_review\nand not approved?"}
+    Needs -- yes --> Skip3["render_skipped: 'N flag(s) need review;\nre-run with approve_flagged=true'"]
+    Needs -- no --> Render["document.render_documents:\n.docx/.pdf → data/documents/{tailor_id}/"]
+    Render --> Done["documents: [...], render_skipped: None"]
+```
+
 - `validate_cv` — layered gate: (a) exact `raw_source_map` hit passes;
   (b) difflib similarity vs. original bullets ≥ threshold
   (`VALIDATION_SIMILARITY_THRESHOLD`, default 0.55) passes; (c) anything

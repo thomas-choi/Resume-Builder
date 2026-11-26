@@ -1,16 +1,56 @@
+# The one compose file, for local dev AND the cloud VM. Every ${VAR} is
+# interpolated by Compose from the `.env` next to it (template: .env.example).
+#
+#   local: docker compose up --build        builds ./Dockerfile, tags it
+#                                           ${IMAGE_REPO}:${IMAGE_TAG}
+#   VM:    docker compose pull && docker compose up -d
+#                                           the VM has no source tree, so it
+#                                           only ever pulls; `build:` is never
+#                                           used there.
+#
+# scripts/deploy_to_vm.sh copies this file and .env.prod to the VM.
 services:
   api:
     build: .
-    image: resume-builder
+    image: ${IMAGE_REPO:-thomaschoi/resume-builder}:${IMAGE_TAG:-latest}
     container_name: resume-builder
-    # ${API_PORT:-8000} is substituted from .env by Compose; the container binds
-    # the same port (via API_PORT in env_file), so host and container agree.
+    # `missing`, not `always`: `always` would replace a locally built image
+    # with the Docker Hub one on every `up`. A moving tag like `latest` is
+    # refreshed by the explicit `docker compose pull` in the VM steps.
+    pull_policy: missing
+    restart: unless-stopped
     ports:
       - "${API_PORT:-8000}:${API_PORT:-8000}"
     env_file:
       - .env
     environment:
       DATA_DIR: /app/data
+      # Which user the app runs as. docker-entrypoint.sh starts as root, chowns
+      # data/ and logs/ to this uid:gid, then drops to it via gosu (so NOT
+      # compose's `user:`, which would skip the chown). Empty = use the owner
+      # of the mounted ./data.
+      HOST_UID: ${HOST_UID:-}
+      HOST_GID: ${HOST_GID:-}
     volumes:
+      # Both are host-side state that must outlive the container: data/ is the
+      # profile store (and PII — back it up, see OPERATIONS.md "Data
+      # management"), logs/ makes app.log readable without `docker exec`.
       - ./data:/app/data
       - ./logs:/app/logs
+    healthcheck:
+      # urllib, not curl: the python:3.11-slim runtime has no curl installed.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:${API_PORT:-8000}/healthz').status==200 else 1)
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      # An unbounded json-file log will eventually fill a small VM disk.
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

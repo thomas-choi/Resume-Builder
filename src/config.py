@@ -9,7 +9,6 @@ import sys;
 
 load_dotenv()
 
-ANTHROPIC_API_KEY: str | None = os.getenv("ANTHROPIC_API_KEY")
 # Optional. Raises GitHub rate limits *and* unlocks the richer GraphQL
 # contribution data (repositoriesContributedTo + per-repo commit counts).
 GITHUB_TOKEN: str | None = os.getenv("GITHUB_TOKEN")
@@ -44,7 +43,9 @@ GITHUB_REPOS_PER_EXTRACTION: int = int(os.getenv("GITHUB_REPOS_PER_EXTRACTION", 
 
 # LLM provider config (same method as FUND's AgentConfig / get_llm)
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "anthropic")
-LLM_API_KEY: str | None = os.getenv("LLM_API_KEY") or ANTHROPIC_API_KEY
+# The one key for whichever provider is selected — no per-vendor key variables
+# (ANTHROPIC_API_KEY is deliberately NOT read; see HISTORY.md 2026-11-24).
+LLM_API_KEY: str | None = os.getenv("LLM_API_KEY")
 # Optional: current Claude models reject non-default sampling params, so
 # temperature is only passed to the provider when explicitly set.
 LLM_TEMPERATURE: float | None = (
@@ -54,6 +55,13 @@ LLM_MAX_TOKENS: int = int(os.getenv("LLM_MAX_TOKENS", "8000"))
 LLM_BASE_URL: str | None = os.getenv("LLM_BASE_URL")
 # Max seconds of inactivity tolerated by the provider client
 LLM_STREAM_TIMEOUT_S: int = int(os.getenv("LLM_STREAM_TIMEOUT_S", "90"))
+
+# Retry for transient provider failures (rate limits, timeouts, 5xx) — see
+# src/utils/llm_retry.py. Provider-agnostic: applies whichever SDK LLM_PROVIDER
+# selects. Total attempts per call = 1 + LLM_MAX_RETRIES.
+LLM_MAX_RETRIES: int = int(os.getenv("LLM_MAX_RETRIES", "3"))
+LLM_RETRY_BASE_DELAY_S: float = float(os.getenv("LLM_RETRY_BASE_DELAY_S", "2"))
+LLM_RETRY_MAX_DELAY_S: float = float(os.getenv("LLM_RETRY_MAX_DELAY_S", "30"))
 
 EXTRACTION_MODEL: str = os.getenv("EXTRACTION_MODEL", "claude-haiku-4-5-20251001")
 SYNTHESIS_MODEL: str = os.getenv("SYNTHESIS_MODEL", "claude-sonnet-5")

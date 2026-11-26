@@ -1,7 +1,7 @@
 """End-to-end pipeline against the real Anthropic API.
 
 Run with: pytest -m integration
-Requires ANTHROPIC_API_KEY; skipped otherwise.
+Requires LLM_API_KEY (with LLM_PROVIDER=anthropic); skipped otherwise.
 """
 
 import os
@@ -15,7 +15,7 @@ from src.tools.docx_reader import read_docx
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        not os.getenv("ANTHROPIC_API_KEY"), reason="ANTHROPIC_API_KEY not set"
+        not os.getenv("LLM_API_KEY"), reason="LLM_API_KEY not set"
     ),
 ]
 

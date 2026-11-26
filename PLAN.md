@@ -68,7 +68,7 @@ data/
 ## Environment variables (`.env.example`, kept in sync every phase)
 
 ```
-ANTHROPIC_API_KEY=sk-...
+LLM_API_KEY=sk-...                # was ANTHROPIC_API_KEY until 2026-11-24
 GITHUB_TOKEN=ghp-...            # optional, raises GitHub rate limits
 EXTRACTION_MODEL=claude-haiku-4-5-20251001
 SYNTHESIS_MODEL=claude-sonnet-5
@@ -1691,6 +1691,131 @@ title (`.app > header h1`) 1.2 → 1.6rem; panel headers (`.panel h2`) 1 → 1.2
 the edit boxes (`input`/`textarea`, now also `input[type="password"]` and
 `select`) gain `font-size: 1.05rem` and `padding: 0.45rem`. No behavioural change,
 so no test asserts pixel sizes; verified by `npm run build` and visually.
+
+---
+
+## Phase 9 — Ingestion resilience: raw-source preservation, LLM retry, resume-from-archive — **implemented 2026-07-24**
+
+Triggered by a concrete failure mode: the extraction LLM (currently `LLM_PROVIDER=deepseek`,
+but the mechanism must stay provider-agnostic since that value is swapped per
+deployment) goes down mid-`/ingest`, either briefly (a single blip) or for an
+extended outage (minutes). Three requirements, three tiers of the same problem:
+
+1. The GitHub download must survive independently of what extraction does with it.
+2. A transient extraction failure should retry in place instead of immediately
+   being treated as "this repo/source is permanently unextractable."
+3. Once the provider is back, a failed run should be retriable from the raw data
+   already on disk — no re-fetching GitHub, no re-uploading a CV.
+
+### 9.a — Raw GitHub source is already preserved (verify + regression-test, no behavior change)
+
+**Finding, not a bug.** `POST /ingest` ([routes.py](src/api/routes.py)) already
+writes the fetched GitHub `SourceDocument` to
+`data/users/{uid}/sources/{run_id}/github/github.json` (via
+`run_store.save_source_file`) and writes `manifest.json`
+**before** the ingestion graph runs — the same order already used for uploaded
+CVs and LinkedIn exports. So if extraction fails completely and `/ingest`
+raises a `500`, the as-fetched GitHub document and the manifest entry are
+already on disk; nothing about this phase changes that ordering. What was
+missing was a test pinning the guarantee down, since today it holds only "by
+construction." Add `test_ingest_preserves_archived_sources_when_the_graph_fails`
+in `tests/unit/test_api.py`: an ingestion graph whose `extract_source` node
+raises leaves `sources/{run_id}/github/github.json` and `manifest.json` intact
+on disk despite the `500` response.
+
+### 9.b — Exponential-backoff retry for transient provider failures
+
+**Problem.** [extraction.py `_extract_text`](src/agents/extraction.py) calls
+`llm.invoke()` exactly once. A transport-level failure (rate limit, timeout,
+connection reset, provider 5xx) propagates straight into the existing
+coarse-grained resilience (`_extract_github`'s batch-splitting, then
+per-repo dropping) — the right tool for "this specific repo's content breaks
+the model," but the wrong one for "the provider had a 10-second blip." Note
+this is a different failure surface than the existing parse-level salvage
+(`_parse_response`/`_salvage`): with `include_raw=True`, a malformed model
+response comes back as *data* (`parsing_error` in the returned dict), never an
+exception — so anything that actually raises out of `llm.invoke()` is a
+transport/provider failure, which is exactly what a retry is for, and it
+composes cleanly underneath the existing salvage/batch logic without touching it.
+
+- New `src/utils/llm_retry.py`: `call_with_retry(fn, label)` retries a zero-arg
+  callable with exponential backoff + jitter. Retryable: exceptions whose class
+  name matches `RateLimitError|APIConnectionError|APITimeoutError|
+  InternalServerError|ServiceUnavailableError|Timeout|Connect*|ReadTimeout` (name
+  matching, not `isinstance`, so no per-provider SDK needs importing — `
+  LLM_PROVIDER` swaps between openai/anthropic/google/nvidia/deepseek/openrouter
+  SDKs), or exceptions carrying a `status_code` (direct or via `.response`) in
+  `{429, 500, 502, 503, 504}`. Not retryable: auth/config errors (401/403/400) —
+  retrying a bad API key just burns time before failing anyway.
+- New config: `LLM_MAX_RETRIES` (default `3`), `LLM_RETRY_BASE_DELAY_S` (default
+  `2`), `LLM_RETRY_MAX_DELAY_S` (default `30`) — provider-agnostic, read by
+  `llm_retry.py`.
+- Wired into `extraction.py._extract_text`'s single `llm.invoke()` call, the
+  choke point used by both plain-text and per-batch/per-repo GitHub extraction.
+  Each retry is logged (`logger.warning`) so a run that recovered after two
+  retries is visible in `logs/app.log` rather than silently smoothed over.
+- Scoped to `extraction.py` only for now (not `synthesis.py`/`tailoring.py`/
+  `validation.py`) — those all call `make_llm(...).with_structured_output(...)`
+  too and could reuse `call_with_retry` later the same way, but extraction is
+  the reported pain point and the one with the existing partial-failure
+  machinery this needs to sit underneath.
+
+**Tests:** `test_extraction.py` — a fake LLM that raises a retryable error N
+times then succeeds still produces a full extraction; one that always raises a
+non-retryable error fails immediately (no wasted retry attempts); retry count
+and backoff respect `LLM_MAX_RETRIES`/`LLM_RETRY_BASE_DELAY_S` (`time.sleep`
+mocked out so the test suite doesn't slow down); a fake that exhausts all
+retries still triggers the existing per-repo/per-source drop-and-continue
+behavior unchanged.
+
+### 9.c — Resume-from-archive: retry a failed run without re-fetching anything
+
+**Problem.** If a whole `/ingest` call fails (every source unextractable — an
+extended provider outage past what 9.b's retries can absorb), the only way to
+try again today is to resubmit the entire request: re-download GitHub
+(re-asking for a token, re-spending rate limit), re-upload the CV, re-paste
+free text. The exact bytes from the failed attempt are already sitting under
+`sources/{run_id}/` (9.a) — there is no reason to ask for them again.
+
+- New `POST /ingest/{run_id}/retry` (`run_id` = the failed run to retry, path
+  param): loads `sources/{run_id}/manifest.json` via `run_store.load_manifest`
+  (ownership-checked the same way `GET /ingest/{job_id}/events` checks job
+  ownership — unknown or someone-else's `run_id` both 404 identically, never
+  distinguished); reconstructs each archived input back into a `SourceDocument`
+  — `github.json` is `SourceDocument.model_validate(json.loads(...))` directly,
+  archived CVs are re-read with the existing `read_docx`/`read_pdf`, archived
+  LinkedIn exports with `read_linkedin_export`, the archived
+  `linkedin-summary.txt` with `free_text_source` — the same per-format helpers
+  `/ingest` already uses, so a retried run extracts from byte-identical input;
+  mints a **new** `run_id` for this attempt's manifest/output (accepts an
+  optional `job_id` form field the same way `/ingest` does) rather than
+  mutating the failed run in place, linking back via a `retried_from` field on
+  the new manifest — preserves the failed attempt's own audit trail and matches
+  the existing "one call = one run" model everywhere else; re-runs
+  `build_ingestion_graph()` over the reconstructed sources through the same
+  SSE-publishing/error-handling path as `/ingest`.
+- `routes.py`'s `ingest()` body from `queue = jobs.create(...)` onward is
+  factored into a shared `_run_ingestion(email, run_id, sources, profile_id)`
+  helper so `/ingest` and `/ingest/{run_id}/retry` share identical
+  streaming/error-handling instead of duplicating it.
+- Manual trigger (a UI button, or a bare `curl`), not an automatic
+  background poller — this app is synchronous FastAPI + SSE with no job
+  scheduler/queue, and adding one solely for this would be a much larger
+  change than the problem calls for.
+- `run_store.write_manifest` gains an optional `retried_from: str | None`
+  parameter, stored in the manifest when set.
+
+**Tests:** new `test_load_archived_sources_*` cases in `test_api.py` (or a
+dedicated `test_ingest_retry.py`) — retry succeeds using only archived sources
+(`fetch_github_profile` mocked to assert it is **never** called on the retry
+path); 404 for an unknown or another account's `run_id`; 400 when a run's
+manifest has no `stored_path` entries left to replay; the new manifest records
+`retried_from`.
+
+**Docs:** `TECHNICAL-DESIGN.md` (retry-then-resume data flow), `API-REFERENCE.md`
+(new endpoint), `OPERATIONS.md` (the three new env vars + a curl example),
+`PRODUCT-GUIDE.md` (user-facing: "if ingestion fails, retry without re-entering
+GitHub/CV"), `HISTORY.md`.
 
 ---
 

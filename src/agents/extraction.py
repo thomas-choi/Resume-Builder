@@ -19,6 +19,7 @@ from src.models.schemas import (
     SourceExtraction,
 )
 from src.tools.github_client import RepoChunk, render_repo_document, split_repo_sections
+from src.utils.llm_retry import call_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -108,26 +109,30 @@ def _extract_text(source: SourceDocument, raw_text: str) -> SourceExtraction:
     llm = make_llm(config.EXTRACTION_MODEL).with_structured_output(
         SourceExtraction, include_raw=True
     )
-    response = llm.invoke(
-        [
-            (
-                "system",
-                extraction_prompt.SYSTEM.format(
-                    skill=resolve_skill("source-extraction"),
-                    source_id=source.id,
-                ),
+    messages = [
+        (
+            "system",
+            extraction_prompt.SYSTEM.format(
+                skill=resolve_skill("source-extraction"),
+                source_id=source.id,
             ),
-            (
-                "user",
-                extraction_prompt.USER.format(
-                    source_type=source.source_type,
-                    source_id=source.id,
-                    structured=_structured_block(source),
-                    raw_text=raw_text,
-                ),
+        ),
+        (
+            "user",
+            extraction_prompt.USER.format(
+                source_type=source.source_type,
+                source_id=source.id,
+                structured=_structured_block(source),
+                raw_text=raw_text,
             ),
-        ]
-    )
+        ),
+    ]
+    # A transient provider failure (rate limit, timeout, 5xx) is retried here,
+    # underneath the batch-splitting/per-repo fallback in `_extract_github`: a
+    # response that *parses* badly comes back as data (`include_raw=True`)
+    # rather than an exception, so anything that raises is a transport failure
+    # worth retrying before that coarser resilience kicks in.
+    response = call_with_retry(lambda: llm.invoke(messages), label=source.id)
     return _parse_response(response, source.id)
 
 
