@@ -735,6 +735,88 @@ paused — a `review.json` copy of the items the person was shown. The same URL
 keeps working after a restart. There is no listing or deletion endpoint yet —
 the `documents` array in the tailor response is the index.
 
+## CV chat (Phase 10)
+
+A chat is bound to one tailoring run (`tailor_id` from `POST /tailor`) and is
+stored in that run's directory as `chat.json`, so it survives a restart. Every
+route below answers **404** when the run has no saved tailored CV — unknown,
+another account's, or never finished. `POST /tailor` (and `/resume`) responses
+now also carry `profile_version`, the profile version the run was tailored from;
+the chat checks every edit against that version.
+
+**Session object** (returned by every chat route):
+
+```json
+{
+  "tailor_id": "…", "profile_id": "…", "profile_version": 3,
+  "draft": { TailoredCV },
+  "pins": {"experiences": ["Senior Engineer at Acme Corp"], "projects": [], "skills": ["Python"]},
+  "validation": { ValidationResult — may include kind "headline"/"summary" flags },
+  "history": [{"role": "user"|"assistant", "content": "…", "at": "ISO-8601"}],
+  "can_undo": true
+}
+```
+
+### GET /tailor/{tailor_id}/chat
+
+Opens the chat, starting it on first call from the run's tailored CV, its
+validation result and the source profile's saved pins.
+
+### POST /tailor/{tailor_id}/chat
+
+**Body:** `{"message": "pin the Acme role and shorten the summary"}` (blank → 400).
+
+**Response 200:** `{"reply": "…", …session}`. The chat model (`CHAT_MODEL`)
+returns structured edits — `pin`/`unpin`/`include` (profile items),
+`exclude`/`rewrite_bullet`/`reorder` (draft items), `set_headline`/`set_summary`,
+`regenerate` (re-tailor with the pins as must-includes and the message as extra
+instructions). They are applied deterministically; an edit that cannot be
+applied (bad index, excluding a pinned item) is skipped and named in the reply.
+When the CV content changed, the anti-fabrication gate re-runs, plus an LLM
+check of a reworded headline/summary; untraceable claims are flagged and named
+in the reply.
+
+### POST /tailor/{tailor_id}/chat/undo
+
+Restores draft + pins + validation from before the last change (up to 20
+steps). **409** when there is nothing to undo.
+
+### POST /tailor/{tailor_id}/chat/save-cv
+
+**Body:** `{"filename": "Acme backend", "approve_flagged": false, "overwrite": false}`
+
+Renders the current draft to `<filename>.docx` (and `.pdf` when LibreOffice is
+available). `filename` is 1–80 characters of letters, digits, space, `.`, `_`,
+`-`, starting with a letter or digit; a trailing `.docx`/`.pdf` is dropped.
+
+**Response 200:**
+`{"filename": "Acme backend", "documents": [{"kind": "cv", "format": "docx", "filename": "Acme backend.docx", "size_bytes": 12345, "url": "/document/{tailor_id}/saved/Acme%20backend.docx"}]}`
+
+**Errors:** `400` bad name · `409` the name already exists (resend with
+`overwrite: true`) · `409` the draft has validation flags and
+`approve_flagged` is false.
+
+### POST /tailor/{tailor_id}/chat/save-profile
+
+**Body:** `{"profile_id": "alice-backend"}` — same rule as any `profile_id`
+(`[A-Za-z0-9_-]{1,64}`).
+
+Saves the chat's **source profile** with the chat's pins as a **new** profile
+at v1; the original profile is untouched. Pins are stored in
+`CareerProfile.pinned` and later `POST /tailor` runs treat them as must-includes.
+
+**Response 200:** `{"profile_id": "alice-backend", "version": 1}` ·
+**Errors:** `400` bad id · `409` that id already exists.
+
+### GET /document/{tailor_id}/saved/{filename}
+
+Downloads a CV saved by `save-cv` (`filename` includes `.docx` or `.pdf`).
+**400** other extensions or an unsafe name · **404** not saved.
+
+`CareerProfile` gains `pinned: {experiences, projects, skills}` (default empty);
+`GET/PUT /profile/{id}` carry it unchanged. The synthesis model can never set
+it — only a person, through "Save profile as".
+
 ## Accounts & password auth (`/auth/*`, Phase 7)
 
 Email + password sign-up/sign-in (design doc §14). The email address is the

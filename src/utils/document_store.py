@@ -12,6 +12,11 @@ holds what that execution produced:
 - ``review.json`` — the flagged items a human was asked about (Phase 4),
   written when the graph pauses and kept afterwards as the record of what was
   put in front of them.
+- ``chat.json`` — the CV chat session (Phase 10): current draft, pins, history
+  and undo stack.
+- ``saved/<name>.docx`` / ``.pdf`` — CVs the person saved from the chat under a
+  name of their choosing. The name is validated against a strict character set
+  and resolved inside ``saved/``, so it can never address another path.
 
 Filenames are fixed per (kind, format) rather than caller-supplied, so a
 document request can never address a path outside the tailor's directory.
@@ -29,6 +34,15 @@ logger = logging.getLogger(__name__)
 
 _RESULT_NAME = "tailor.json"
 _REVIEW_NAME = "review.json"
+_CHAT_NAME = "chat.json"
+_SAVED_DIR = "saved"
+# Undo depth kept in chat.json — enough to back out of a bad run of edits
+# without the file growing without bound.
+CHAT_UNDO_LIMIT = 20
+
+# A person-chosen file name for a saved CV: letters, digits, space, '.', '_',
+# '-'; must start with a letter or digit (no hidden files, no "..").
+_SAVED_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}")
 
 # kind -> filename stem. A closed set: callers pick a kind, never a filename.
 _STEMS = {"cv": "cv", "cover_letter": "cover-letter"}
@@ -168,3 +182,78 @@ def load_review(email: str, tailor_id: str) -> dict | None:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def chat_path(email: str, tailor_id: str) -> Path:
+    """Path of a tailoring run's CV chat session (existing or not)."""
+    return document_dir(email, tailor_id) / _CHAT_NAME
+
+
+def save_chat(email: str, tailor_id: str, payload: dict) -> Path:
+    """Persist a CV chat session (a serialized `ChatSession`)."""
+    path = chat_path(email, tailor_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.debug("document_store: saved chat for tailor %s -> %s", tailor_id, path)
+    return path
+
+
+def load_chat(email: str, tailor_id: str) -> dict | None:
+    """Read a run's CV chat session, or ``None`` if none was started."""
+    path = chat_path(email, tailor_id)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate_saved_name(name: str) -> str:
+    """Normalize a person-chosen CV file name to a safe stem.
+
+    Surrounding whitespace and a trailing ``.docx`` / ``.pdf`` are dropped, so
+    "My CV.docx" and "My CV" name the same file.
+
+    Raises:
+        ValueError: If the name is empty, too long, or has unsafe characters.
+    """
+    stem = (name or "").strip()
+    for ext in (".docx", ".pdf"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)].rstrip()
+    if not _SAVED_NAME_RE.fullmatch(stem) or ".." in stem:
+        raise ValueError(
+            "file name must be 1-80 characters of letters, digits, spaces, "
+            "'.', '_' or '-', starting with a letter or digit"
+        )
+    return stem
+
+
+def saved_path(email: str, tailor_id: str, name: str, fmt: str) -> Path:
+    """Path of a CV saved from the chat as ``<name>.<fmt>`` (existing or not).
+
+    Raises:
+        ValueError: On an unsafe name/``tailor_id`` or an unknown format.
+    """
+    if fmt not in _FORMATS:
+        raise ValueError(f"unknown document format {fmt!r} (expected: {', '.join(_FORMATS)})")
+    root = document_dir(email, tailor_id) / _SAVED_DIR
+    path = root / f"{validate_saved_name(name)}.{fmt}"
+    if not config.within(root, path):
+        raise ValueError(f"file name {name!r} escapes the saved directory")
+    return path
+
+
+def list_saved(email: str, tailor_id: str, name: str) -> list[dict]:
+    """Describe the files saved under one name (docx first, pdf if converted)."""
+    documents = []
+    for fmt in _FORMATS:
+        path = saved_path(email, tailor_id, name, fmt)
+        if path.exists():
+            documents.append(
+                {
+                    "kind": "cv",
+                    "format": fmt,
+                    "filename": path.name,
+                    "size_bytes": path.stat().st_size,
+                }
+            )
+    return documents

@@ -113,7 +113,7 @@ export function ProfilePanel({ profileId }: Props) {
 
   if (!profileId) {
     return (
-      <section className="panel" aria-labelledby="profile-heading">
+      <section className="panel profile-panel" aria-labelledby="profile-heading">
         <h2 id="profile-heading">2 · Profile</h2>
         <p className="muted">Ingest some sources, or load a profile by id, to start.</p>
       </section>
@@ -126,7 +126,7 @@ export function ProfilePanel({ profileId }: Props) {
   // renders as the retryable banner below instead.
   if (query.isError && !draft) {
     return (
-      <section className="panel" aria-labelledby="profile-heading">
+      <section className="panel profile-panel" aria-labelledby="profile-heading">
         <h2 id="profile-heading">2 · Profile</h2>
         <p role="alert">Could not load {profileId}: {(query.error as Error).message}</p>
       </section>
@@ -134,7 +134,7 @@ export function ProfilePanel({ profileId }: Props) {
   }
   if (!draft) {
     return (
-      <section className="panel" aria-labelledby="profile-heading">
+      <section className="panel profile-panel" aria-labelledby="profile-heading">
         <h2 id="profile-heading">2 · Profile</h2>
         <p>Loading profile…</p>
       </section>
@@ -152,7 +152,7 @@ export function ProfilePanel({ profileId }: Props) {
     });
 
   return (
-    <section className="panel" aria-labelledby="profile-heading">
+    <section className="panel profile-panel" aria-labelledby="profile-heading">
       <h2 id="profile-heading">2 · Profile</h2>
       {query.isError && (
         <p role="alert" className="warn">

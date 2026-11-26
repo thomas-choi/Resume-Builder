@@ -74,7 +74,7 @@ def test_unauthenticated_business_route_is_401(app_client, method, path):
     # not hand-listed) — the whole point of the router-level dependency (§14.8).
     concrete = path.replace("{profile_id}", "p1").replace("{tailor_id}", "t1").replace(
         "{job_id}", "j1"
-    )
+    ).replace("{filename}", "cv.docx")
     app_client.cookies.clear()
     resp = app_client.request(method, concrete)
     assert resp.status_code == 401
@@ -257,3 +257,42 @@ def test_logs_carry_the_uid_not_the_email(
 
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "a@example.com" not in text  # the raw address is never logged
+
+
+# --------------------------------------------------------------------------
+# CV chat (Phase 10): a chat and its saved files belong to the run's owner
+# --------------------------------------------------------------------------
+
+
+def test_cv_chat_is_isolated_per_account(app_client, two_accounts, sample_profile):
+    from src.models.schemas import TailoredCV as _CV
+    from src.utils import document_store
+
+    a_cookie, b_cookie = two_accounts
+    profile_id, version = profile_store.save_profile("a@example.com", sample_profile)
+    document_store.save_result(
+        "a@example.com",
+        "t-chat-a",
+        {
+            "profile_id": profile_id,
+            "profile_version": version,
+            "tailored_cv": _CV(headline="H", summary="S").model_dump(),
+            "validation": {"passed": True, "flags": [], "needs_review": False},
+        },
+    )
+    _cookie(app_client, a_cookie)
+    assert app_client.get("/tailor/t-chat-a/chat").status_code == 200
+
+    _cookie(app_client, b_cookie)
+    assert app_client.get("/tailor/t-chat-a/chat").status_code == 404
+    assert app_client.post("/tailor/t-chat-a/chat", json={"message": "hi"}).status_code == 404
+    assert (
+        app_client.post("/tailor/t-chat-a/chat/save-cv", json={"filename": "x"}).status_code
+        == 404
+    )
+    assert (
+        app_client.post(
+            "/tailor/t-chat-a/chat/save-profile", json={"profile_id": "stolen"}
+        ).status_code
+        == 404
+    )

@@ -12,7 +12,7 @@ from src import config
 from src.agents.llm import make_llm
 from src.agents.skills import resolve_skill
 from src.chains.prompts import synthesis_prompt
-from src.models.schemas import CareerProfile, SourceExtraction
+from src.models.schemas import CareerProfile, PinSet, SourceExtraction
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,8 @@ def synthesize(extractions: list[SourceExtraction]) -> CareerProfile:
         ]
     )
     profile.raw_source_map = build_raw_source_map(profile)
+    # Pins are a person's choice (CV chat); the synthesis model must not set them.
+    profile.pinned = PinSet()
     logger.debug(
         "synthesize: profile name=%r, %d experiences, %d projects, %d skills, "
         "%d conflicts",

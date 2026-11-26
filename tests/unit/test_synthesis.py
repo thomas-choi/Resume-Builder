@@ -171,3 +171,12 @@ def test_synthesis_degrades_without_skills(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "SKILLS_DIR", tmp_path / "absent")
     fake = _synthesize_capturing(monkeypatch)
     assert "Conflict surfacing over silent resolution" not in fake.calls[0][0][1]
+
+
+def test_synthesize_never_lets_the_model_set_pins(monkeypatch):
+    """Phase 10: pins are a person's choice — a model-emitted pin is discarded."""
+    from src.models.schemas import PinSet
+
+    merged = CareerProfile(name="Alice Smith", pinned=PinSet(skills=["Python"]))
+    monkeypatch.setattr(synthesis, "make_llm", lambda model, **kw: FakeLLM(merged))
+    assert synthesis.synthesize([]).pinned.is_empty()

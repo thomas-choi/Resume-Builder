@@ -1819,6 +1819,33 @@ GitHub/CV"), `HISTORY.md`.
 
 ---
 
+## Phase 10 — CV chat: refine a tailored CV by conversation — **implemented 2026-11-26**
+
+A "Refine with chat" pop-up on a finished tailoring run: CV preview on the
+left, chat with the LLM on the right. Three user goals:
+
+1. **Select important items in the profile** — pin/unpin profile items
+   (experience, project, skill); pinned items always stay on the CV, and
+   **"Save profile as"** writes the source profile plus those pins to a
+   **new** profile id the person types (the original is untouched; an
+   existing id → 409). Tailoring treats pins as must-includes.
+2. **Adjust and re-create the CV in the pop-up** — include/exclude items,
+   reword headline/summary/bullets, reorder, or regenerate with extra
+   instructions. The LLM returns structured edits (`CVEditPlan`), never a CV;
+   they are applied deterministically and the anti-fabrication gate re-runs —
+   rewording only facts already in the profile (the user's choice), with a
+   reworded headline/summary LLM-checked too. Undo restores the last snapshot.
+3. **"Save CV as"** renders the current draft to `<name>.docx` (+ `.pdf`) under
+   a name the person types, gated on flags (`approve_flagged`) like `/tailor`;
+   an existing name → 409 unless `overwrite`.
+
+Design: `src/agents/cv_chat_graph.py` (`interpret_request → apply_edits →
+validate_draft → compose_reply`), `src/agents/cv_chat.py` (agent call, pure
+applier, session persistence in `chat.json`), five routes under
+`/tailor/{tailor_id}/chat*` plus `GET /document/{tailor_id}/saved/{filename}`,
+`CvChatModal.tsx`. New config: `CHAT_MODEL` (defaults to `TAILORING_MODEL`),
+`CHAT_HISTORY_TURNS` (12). See TECHNICAL-DESIGN.md "CV chat (Phase 10)".
+
 ## Docs sync (every phase, mandatory per CLAUDE.md)
 
 - `TECHNICAL-DESIGN.md` — "Implementation notes" section per phase (two-graph split, JSON storage, interrupt design in Phase 4) + Mermaid diagrams of implemented graphs.

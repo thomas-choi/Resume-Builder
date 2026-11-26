@@ -46,6 +46,15 @@ export interface CareerProfile {
   summary_narrative: string;
   raw_source_map: Record<string, string>;
   conflicts: Conflict[];
+  /** Items a person marked important in the CV chat; absent on older profiles. */
+  pinned?: PinSet;
+}
+
+/** Pinned profile items, by identity: "<title> at <company>", project/skill name. */
+export interface PinSet {
+  experiences: string[];
+  projects: string[];
+  skills: string[];
 }
 
 export interface JobRequirements {
@@ -155,6 +164,7 @@ export interface UserPublic {
 
 export interface TailorResponse {
   profile_id: string;
+  profile_version?: number | null;
   tailor_id: string;
   job_requirements: JobRequirements;
   tailored_cv: TailoredCV;
@@ -165,4 +175,32 @@ export interface TailorResponse {
   review_required: boolean;
   review: ReviewRequest | null;
   review_url: string | null;
+}
+
+/** One message in a CV chat (Phase 10). */
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+  at: string;
+}
+
+/** GET/POST /tailor/{id}/chat — the chat session as the client sees it. */
+export interface ChatSessionView {
+  tailor_id: string;
+  profile_id: string;
+  profile_version: number;
+  draft: TailoredCV;
+  pins: PinSet;
+  validation: ValidationResult;
+  history: ChatTurn[];
+  can_undo: boolean;
+}
+
+export interface ChatReply extends ChatSessionView {
+  reply: string;
+}
+
+export interface SavedCvResponse {
+  filename: string;
+  documents: RenderedDocument[];
 }

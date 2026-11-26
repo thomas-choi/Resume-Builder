@@ -116,4 +116,69 @@ describe("App session lifecycle", () => {
     expect(screen.queryByText("alice-cv.docx")).toBeNull();
     expect(screen.getByLabelText("Job post")).toHaveValue("");
   });
+
+  it("docks the CV chat bottom-left: disabled until a run, live after, reset on profile change", async () => {
+    vi.spyOn(api, "tailor").mockResolvedValue(tailorResponse);
+    vi.spyOn(api, "getChat").mockResolvedValue({
+      tailor_id: "t-1",
+      profile_id: "alice",
+      profile_version: 1,
+      draft: tailorResponse.tailored_cv,
+      pins: { experiences: [], projects: [], skills: [] },
+      validation: tailorResponse.validation,
+      history: [],
+      can_undo: false,
+    });
+    const user = userEvent.setup();
+    renderWithClient(<App />);
+
+    // Always there, even before any profile is loaded.
+    const dock = screen.getByRole("complementary", { name: "CV chat" });
+    expect(screen.getByLabelText("Message")).toBeDisabled();
+
+    await load(user, "alice");
+    await user.type(screen.getByLabelText("Job post"), "Backend engineer wanted");
+    await user.click(screen.getByRole("button", { name: "Tailor CV" }));
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+
+    await user.click(screen.getByRole("button", { name: "Refine with chat" }));
+    expect(await screen.findByRole("dialog", { name: "Refine CV" })).toBeInTheDocument();
+    expect(dock).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await load(user, "bob");
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeDisabled());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("says why the chat is off while a review is pending, and opens it once answered", async () => {
+    vi.spyOn(api, "tailor").mockResolvedValue(tailorFixture()); // paused for review
+    const resume = vi.spyOn(api, "resumeTailor").mockResolvedValue(tailorResponse);
+    vi.spyOn(api, "getChat").mockResolvedValue({
+      tailor_id: "t-1",
+      profile_id: "alice",
+      profile_version: 1,
+      draft: tailorResponse.tailored_cv,
+      pins: { experiences: [], projects: [], skills: [] },
+      validation: tailorResponse.validation,
+      history: [],
+      can_undo: false,
+    });
+    const user = userEvent.setup();
+    renderWithClient(<App />);
+
+    await load(user, "alice");
+    await user.type(screen.getByLabelText("Job post"), "Backend engineer wanted");
+    await user.click(screen.getByRole("button", { name: "Tailor CV" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /2 flagged claim\(s\) waiting for review/,
+    );
+    expect(screen.getByLabelText("Message")).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /and render/ }));
+    expect(resume).toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+    expect(screen.queryByRole("status")).toBeNull();
+  });
 });

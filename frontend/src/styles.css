@@ -313,3 +313,206 @@ button.linklike {
   border-radius: 3px;
   font-size: 0.85em;
 }
+
+/* --- CV chat (Phase 10): dock bottom-left, preview pop-up --------------- */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* The Profile and Tailor columns can grow very long: each scrolls on its own,
+   so the columns beside it stay in place. */
+.panel.profile-panel,
+.panel.tailor-panel {
+  max-height: calc(100vh - 9rem);
+  overflow-y: auto;
+}
+
+/* Room below the panels so the docked chat never hides their last lines. */
+main {
+  padding-bottom: 22rem;
+}
+
+.chat-dock {
+  position: fixed;
+  left: 1rem;
+  bottom: 1rem;
+  width: min(26rem, calc(100vw - 2rem));
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  background: Canvas;
+  color: CanvasText;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.25);
+  /* Above the preview pop-up's backdrop: chat and preview are used together. */
+  z-index: 20;
+}
+
+.chat-dock-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.chat-dock-header h2 {
+  font-size: 1.05rem;
+  margin: 0;
+  flex: 1;
+}
+
+.chat-log {
+  list-style: none;
+  margin: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-y: auto;
+  min-height: 6rem;
+  max-height: 34vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.95rem;
+}
+
+.chat-log .turn {
+  padding: 0.4rem 0.6rem;
+  border-radius: 6px;
+}
+
+.chat-log .turn.user {
+  background: var(--kept);
+  align-self: flex-end;
+}
+
+.chat-log .turn.assistant {
+  background: rgb(127 127 127 / 0.1);
+}
+
+.chat-log .who {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.chat-input {
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-end;
+}
+
+.chat-input textarea {
+  flex: 1;
+}
+
+.chat-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+/* The pop-up sits to the right so the dock beside it stays visible. */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 2vw;
+  z-index: 10;
+}
+
+.modal {
+  background: Canvas;
+  color: CanvasText;
+  border-radius: 8px;
+  width: min(56rem, calc(100vw - 30rem));
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  padding: 1rem 1.25rem;
+  gap: 0.75rem;
+  box-shadow: 0 10px 40px rgb(0 0 0 / 0.3);
+}
+
+.modal-header {
+  display: flex;
+  gap: 1rem;
+  align-items: baseline;
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: 1.3rem;
+}
+
+.modal-header button {
+  margin-left: auto;
+  font-size: 1.4rem;
+  line-height: 1;
+  padding: 0.1rem 0.5rem;
+}
+
+.cv-preview {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+}
+
+.cv-preview h3 {
+  margin-top: 0;
+}
+
+.cv-preview li.flagged {
+  background: var(--flagged);
+}
+
+.cv-preview .pin {
+  color: #b8860b;
+}
+
+.cv-preview .flag {
+  color: var(--warn);
+}
+
+.modal-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.modal-footer form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Narrow screens: the pop-up takes the width; the dock collapses to a bar. */
+@media (max-width: 60rem) {
+  .modal-backdrop {
+    justify-content: center;
+    padding-right: 0;
+  }
+
+  .modal {
+    width: 95vw;
+    max-height: 70vh;
+    margin-bottom: 30vh;
+  }
+}

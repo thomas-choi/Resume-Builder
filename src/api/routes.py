@@ -7,6 +7,7 @@ import re
 import uuid
 from functools import partial
 from pathlib import Path
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -16,10 +17,18 @@ from langgraph.types import Command
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from src.agents import cv_chat
 from src.agents.ingestion_graph import build_ingestion_graph
 from src.agents.tailoring_graph import build_tailoring_graph
 from src.api.deps import current_user
-from src.models.schemas import CareerProfile, ReviewDecision, SourceDocument, User
+from src.models.schemas import (
+    CareerProfile,
+    ChatSession,
+    ReviewDecision,
+    SourceDocument,
+    User,
+)
+from src.tools import docx_renderer
 from src.tools.docx_reader import read_docx
 from src.tools.github_client import (
     GitHubFetchError,
@@ -572,13 +581,24 @@ def _pending_review(state: dict) -> dict | None:
     return interrupts[0].value
 
 
-def _tailor_response(email: str, tailor_id: str, profile_id: str, state: dict) -> dict:
-    """Build (and persist) the response shared by `/tailor` and `/resume`."""
+def _tailor_response(
+    email: str,
+    tailor_id: str,
+    profile_id: str,
+    state: dict,
+    profile_version: int | None = None,
+) -> dict:
+    """Build (and persist) the response shared by `/tailor` and `/resume`.
+
+    `profile_version` records which version was tailored from, so the CV chat
+    (Phase 10) checks later edits against that exact profile.
+    """
     cover_letter = state.get("cover_letter")
     documents = state.get("documents") or []
     review_request = _pending_review(state)
     response = {
         "profile_id": profile_id,
+        "profile_version": profile_version,
         "tailor_id": tailor_id,
         "job_requirements": state["job_requirements"].model_dump(),
         "tailored_cv": state["tailored_cv"].model_dump(),
@@ -627,6 +647,7 @@ async def tailor(request: TailorRequest, user: User = Depends(current_user)) -> 
         profile = profile_store.load_profile(email, profile_id, request.version)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
+    profile_version = request.version or profile_store.latest_version(email, profile_id)
     if not request.job_post.strip():
         raise HTTPException(400, "job_post must not be empty")
 
@@ -650,7 +671,7 @@ async def tailor(request: TailorRequest, user: User = Depends(current_user)) -> 
         )
 
     state = await anyio.to_thread.run_sync(run_graph)
-    return _tailor_response(email, tailor_id, profile_id, state)
+    return _tailor_response(email, tailor_id, profile_id, state, profile_version)
 
 
 def _checked_tailor_id(tailor_id: str) -> str:
@@ -725,7 +746,13 @@ async def resume_tailor(
 
     state = await anyio.to_thread.run_sync(run_graph)
     stored = document_store.load_result(email, tailor_id) or {}
-    return _tailor_response(email, tailor_id, stored.get("profile_id", ""), state)
+    return _tailor_response(
+        email,
+        tailor_id,
+        stored.get("profile_id", ""),
+        state,
+        stored.get("profile_version"),
+    )
 
 
 @router.get("/document/{tailor_id}")
@@ -756,3 +783,197 @@ def get_document(
         # the same 404 as one that was never rendered (§14.8).
         raise HTTPException(404, str(exc)) from exc
     return FileResponse(path, filename=path.name, media_type=_MEDIA_TYPES[format])
+
+
+# --- CV chat (Phase 10) -------------------------------------------------------
+#
+# A chat is bound to one tailoring run and lives in that run's document
+# directory (`chat.json`), so the same per-account isolation applies: another
+# account's tailor_id is simply not found (404).
+
+
+class ChatMessage(BaseModel):
+    message: str
+
+
+class SaveCvRequest(BaseModel):
+    filename: str
+    approve_flagged: bool = False
+    overwrite: bool = False
+
+
+class SaveProfileRequest(BaseModel):
+    profile_id: str
+
+
+def _chat_view(session: ChatSession) -> dict:
+    """The client-facing shape of a chat session (the undo stack stays server-side)."""
+    current = session.current
+    return {
+        "tailor_id": session.tailor_id,
+        "profile_id": session.profile_id,
+        "profile_version": session.profile_version,
+        "draft": current.draft.model_dump(),
+        "pins": current.pins.model_dump(),
+        "validation": current.validation.model_dump(),
+        "history": [turn.model_dump(mode="json") for turn in session.history],
+        "can_undo": bool(session.undo),
+    }
+
+
+def _load_chat_or_404(email: str, tailor_id: str) -> ChatSession:
+    try:
+        return cv_chat.load_session(email, tailor_id)
+    except (cv_chat.ChatError, FileNotFoundError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/tailor/{tailor_id}/chat")
+def get_chat(tailor_id: str, user: User = Depends(current_user)) -> dict:
+    """Open (or start) the CV chat for a tailoring run.
+
+    A new chat starts from the run's tailored CV and validation result, with
+    the source profile's saved pins.
+
+    Raises:
+        HTTPException: 404 when the run has no tailored CV (unknown, another
+            account's, or its result was never written).
+    """
+    tailor_id = _checked_tailor_id(tailor_id)
+    return _chat_view(_load_chat_or_404(user.email, tailor_id))
+
+
+@router.post("/tailor/{tailor_id}/chat")
+async def post_chat(
+    tailor_id: str, body: ChatMessage, user: User = Depends(current_user)
+) -> dict:
+    """Send one chat message; returns the assistant's reply and the updated session.
+
+    The chat agent turns the message into structured edits (pin/unpin, include,
+    exclude, reword, reorder, regenerate); they are applied to the draft and
+    the anti-fabrication gate re-runs on anything that changed.
+    """
+    email = user.email
+    tailor_id = _checked_tailor_id(tailor_id)
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "message must not be empty")
+    _load_chat_or_404(email, tailor_id)  # 404 before spending an LLM call
+    set_user(auth_store.uid(email))
+
+    def run() -> tuple:
+        set_user(auth_store.uid(email))
+        return cv_chat.run_turn(email, tailor_id, message)
+
+    session, reply = await anyio.to_thread.run_sync(run)
+    return {"reply": reply, **_chat_view(session)}
+
+
+@router.post("/tailor/{tailor_id}/chat/undo")
+def undo_chat(tailor_id: str, user: User = Depends(current_user)) -> dict:
+    """Restore the draft and pins as they were before the last change.
+
+    Raises:
+        HTTPException: 404 for an unknown run; 409 when there is nothing to undo.
+    """
+    email = user.email
+    tailor_id = _checked_tailor_id(tailor_id)
+    _load_chat_or_404(email, tailor_id)
+    try:
+        session = cv_chat.undo_turn(email, tailor_id)
+    except cv_chat.ChatError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _chat_view(session)
+
+
+@router.post("/tailor/{tailor_id}/chat/save-cv")
+async def save_chat_cv(
+    tailor_id: str, body: SaveCvRequest, user: User = Depends(current_user)
+) -> dict:
+    """Render the chat's current draft to `<filename>.docx` (+ `.pdf`).
+
+    The same gate as `POST /tailor`: a draft with validation flags is saved
+    only with `approve_flagged`. An existing name is not overwritten unless
+    `overwrite` is set.
+
+    Raises:
+        HTTPException: 400 bad file name; 404 unknown run; 409 name taken or
+            unapproved flags.
+    """
+    email = user.email
+    tailor_id = _checked_tailor_id(tailor_id)
+    try:
+        name = document_store.validate_saved_name(body.filename)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    session = _load_chat_or_404(email, tailor_id)
+    current = session.current
+    if current.validation.needs_review and not body.approve_flagged:
+        raise HTTPException(
+            409,
+            f"{len(current.validation.flags)} claim(s) can't be traced to your "
+            "profile; approve them (approve_flagged) or edit them first",
+        )
+    docx_path = document_store.saved_path(email, tailor_id, name, "docx")
+    if docx_path.exists() and not body.overwrite:
+        raise HTTPException(409, f"a CV named {name!r} already exists")
+    profile = cv_chat.pinned_profile(email, session)
+
+    def render() -> None:
+        docx_renderer.render_cv(current.draft, docx_path, profile.name, profile.contact)
+        pdf_path = docx_path.with_suffix(".pdf")
+        if pdf_path.exists():  # a stale PDF from an overwritten save
+            pdf_path.unlink()
+        docx_renderer.convert_to_pdf(docx_path)
+
+    await anyio.to_thread.run_sync(render)
+    logger.info("cv_chat: tailor %s saved CV as %r", tailor_id, name)
+    return {
+        "filename": name,
+        "documents": [
+            {**doc, "url": f"/document/{tailor_id}/saved/{quote(doc['filename'])}"}
+            for doc in document_store.list_saved(email, tailor_id, name)
+        ],
+    }
+
+
+@router.post("/tailor/{tailor_id}/chat/save-profile")
+def save_chat_profile(
+    tailor_id: str, body: SaveProfileRequest, user: User = Depends(current_user)
+) -> dict:
+    """Save the chat's source profile, with the chat's pins, as a NEW profile.
+
+    The original profile is untouched. The new id must not exist yet.
+
+    Raises:
+        HTTPException: 400 bad id; 404 unknown run; 409 id already taken.
+    """
+    email = user.email
+    tailor_id = _checked_tailor_id(tailor_id)
+    new_id = _validate_profile_id(body.profile_id)
+    session = _load_chat_or_404(email, tailor_id)
+    if profile_store.latest_version(email, new_id) != 0:
+        raise HTTPException(409, f"a profile named {new_id!r} already exists")
+    profile = cv_chat.pinned_profile(email, session)
+    profile_id, version = profile_store.save_profile(email, profile, new_id)
+    logger.info(
+        "cv_chat: tailor %s saved profile %s as %s", tailor_id, session.profile_id, new_id
+    )
+    return {"profile_id": profile_id, "version": version}
+
+
+@router.get("/document/{tailor_id}/saved/{filename}")
+def get_saved_document(
+    tailor_id: str, filename: str, user: User = Depends(current_user)
+) -> FileResponse:
+    """Download a CV saved from the chat, by its file name (`<name>.docx|pdf`)."""
+    stem, dot, fmt = filename.rpartition(".")
+    if not dot or fmt not in _MEDIA_TYPES:
+        raise HTTPException(400, "file name must end in .docx or .pdf")
+    try:
+        path = document_store.saved_path(user.email, _checked_tailor_id(tailor_id), stem, fmt)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not path.exists():
+        raise HTTPException(404, f"no saved CV {filename!r}")
+    return FileResponse(path, filename=path.name, media_type=_MEDIA_TYPES[fmt])

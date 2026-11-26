@@ -22,12 +22,36 @@ from src.models.schemas import (
 def _profile_json(profile: CareerProfile) -> str:
     """Serialize a profile for a prompt, minus the internal source map."""
     return json.dumps(
-        profile.model_dump(exclude={"raw_source_map"}), indent=2, ensure_ascii=False
+        profile.model_dump(exclude={"raw_source_map", "pinned"}), indent=2, ensure_ascii=False
     )
 
 
-def tailor(profile: CareerProfile, requirements: JobRequirements) -> TailoredCV:
-    """Generate a job-targeted CV from the canonical profile."""
+def tailor(
+    profile: CareerProfile, requirements: JobRequirements, instructions: str = ""
+) -> TailoredCV:
+    """Generate a job-targeted CV from the canonical profile.
+
+    Args:
+        profile: The canonical career profile; its `pinned` items are passed as
+            must-includes.
+        requirements: The parsed job posting.
+        instructions: Optional extra direction from the CV chat (Phase 10).
+
+    Returns:
+        The tailored CV.
+    """
+    pinned_block = (
+        ""
+        if profile.pinned.is_empty()
+        else tailoring_prompt.PINNED_BLOCK.format(
+            pinned_json=json.dumps(profile.pinned.model_dump(), indent=2, ensure_ascii=False)
+        )
+    )
+    instructions_block = (
+        tailoring_prompt.INSTRUCTIONS_BLOCK.format(instructions=instructions.strip())
+        if instructions.strip()
+        else ""
+    )
     llm = make_llm(config.TAILORING_MODEL).with_structured_output(TailoredCV)
     return llm.invoke(
         [
@@ -45,6 +69,8 @@ def tailor(profile: CareerProfile, requirements: JobRequirements) -> TailoredCV:
                     job_requirements_json=json.dumps(
                         requirements.model_dump(), indent=2, ensure_ascii=False
                     ),
+                    pinned_block=pinned_block,
+                    instructions_block=instructions_block,
                 ),
             ),
         ]

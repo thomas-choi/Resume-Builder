@@ -61,6 +61,18 @@ def _llm_check(profile: CareerProfile, claim: str) -> _ClaimCheck:
     )
 
 
+def check_claim(profile: CareerProfile, claim: str) -> _ClaimCheck:
+    """LLM-check one free-text claim against the profile.
+
+    Public entry for callers outside the base gate — the CV chat uses it for a
+    reworded headline/summary, which `validate` does not cover.
+
+    Returns:
+        An object with ``supported`` (bool) and ``reason`` (str).
+    """
+    return _llm_check(profile, claim)
+
+
 def validate(profile: CareerProfile, cv: TailoredCV) -> ValidationResult:
     """Check every tailored claim against the profile; flag what can't be traced."""
     flags: list[ValidationFlag] = []

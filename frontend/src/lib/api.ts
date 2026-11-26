@@ -2,6 +2,9 @@
 
 import type {
   CareerProfile,
+  ChatReply,
+  ChatSessionView,
+  SavedCvResponse,
   IngestResponse,
   ProfileListResponse,
   ProfileResponse,
@@ -262,6 +265,56 @@ export function resumeTailor(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(decision),
   });
+}
+
+function chatPath(tailorId: string, suffix = ""): string {
+  return `/tailor/${encodeURIComponent(tailorId)}/chat${suffix}`;
+}
+
+function postJson<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/** Open (or start) the CV chat for a tailoring run. */
+export function getChat(tailorId: string, signal?: AbortSignal): Promise<ChatSessionView> {
+  return request<ChatSessionView>(chatPath(tailorId), { signal });
+}
+
+/** Send one chat message; the server applies the edits and re-validates. */
+export function sendChat(tailorId: string, message: string): Promise<ChatReply> {
+  return postJson<ChatReply>(chatPath(tailorId), { message });
+}
+
+/** Restore the draft and pins from before the last change. */
+export function undoChat(tailorId: string): Promise<ChatSessionView> {
+  return postJson<ChatSessionView>(chatPath(tailorId, "/undo"));
+}
+
+export interface SaveCvInput {
+  filename: string;
+  approveFlagged: boolean;
+  overwrite: boolean;
+}
+
+/** Render the chat's current draft as `<filename>.docx` (+ `.pdf`). */
+export function saveChatCv(tailorId: string, input: SaveCvInput): Promise<SavedCvResponse> {
+  return postJson<SavedCvResponse>(chatPath(tailorId, "/save-cv"), {
+    filename: input.filename,
+    approve_flagged: input.approveFlagged,
+    overwrite: input.overwrite,
+  });
+}
+
+/** Save the source profile with the chat's pins as a new profile id. */
+export function saveChatProfile(
+  tailorId: string,
+  profileId: string,
+): Promise<{ profile_id: string; version: number }> {
+  return postJson(chatPath(tailorId, "/save-profile"), { profile_id: profileId });
 }
 
 /**

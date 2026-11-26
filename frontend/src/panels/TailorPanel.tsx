@@ -10,13 +10,21 @@ import { ReviewPanel } from "./ReviewPanel";
 
 interface Props {
   profileId: string | null;
+  /** Every new result (tailored or resumed after review) — feeds the chat dock. */
+  onTailored?: (result: TailorResponse) => void;
+  /** Open the CV chat preview pop-up for the current result. */
+  onOpenChat?: () => void;
 }
 
-export function TailorPanel({ profileId }: Props) {
+export function TailorPanel({ profileId, onTailored, onOpenChat }: Props) {
   const [jobPost, setJobPost] = useState("");
   const [render, setRender] = useState(true);
   const [coverLetter, setCoverLetter] = useState(false);
-  const [result, setResult] = useState<TailorResponse | null>(null);
+  const [result, setResultState] = useState<TailorResponse | null>(null);
+  const setResult = (next: TailorResponse) => {
+    setResultState(next);
+    onTailored?.(next);
+  };
 
   // The diff is against the same profile the server tailored from.
   const profileQuery = useQuery<ProfileResponse>({
@@ -33,7 +41,7 @@ export function TailorPanel({ profileId }: Props) {
 
   if (!profileId) {
     return (
-      <section className="panel" aria-labelledby="tailor-heading">
+      <section className="panel tailor-panel" aria-labelledby="tailor-heading">
         <h2 id="tailor-heading">3 · Tailor</h2>
         <p className="muted">Build or load a profile first.</p>
       </section>
@@ -50,7 +58,7 @@ export function TailorPanel({ profileId }: Props) {
       : null;
 
   return (
-    <section className="panel" aria-labelledby="tailor-heading">
+    <section className="panel tailor-panel" aria-labelledby="tailor-heading">
       <h2 id="tailor-heading">3 · Tailor</h2>
 
       <label htmlFor="job-post">Job post</label>
@@ -88,6 +96,13 @@ export function TailorPanel({ profileId }: Props) {
 
       {result && (
         <>
+          {/* The chat refines a finished CV; a run paused for review must be
+              answered first, so the chat starts from what survived it. */}
+          {!result.review_required && onOpenChat && (
+            <button type="button" onClick={onOpenChat}>
+              Refine with chat
+            </button>
+          )}
           <h3>{result.tailored_cv.headline}</h3>
           <p>{result.tailored_cv.summary}</p>
 

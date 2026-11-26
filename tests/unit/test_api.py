@@ -987,3 +987,187 @@ def test_tailor_empty_job_post_400(client, sample_profile):
     profile_id, _ = profile_store.save_profile(SINGLE_EMAIL, sample_profile)
     resp = client.post("/tailor", json={"profile_id": profile_id, "job_post": "  "})
     assert resp.status_code == 400
+
+
+# --- CV chat (Phase 10) ---------------------------------------------------------
+
+
+def _seed_chat_run(sample_profile, tailor_id="t-chat", validation=None):
+    from src.models.schemas import PinSet  # noqa: F401 — schema sanity
+
+    profile_id, version = profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    document_store.save_result(
+        SINGLE_EMAIL,
+        tailor_id,
+        {
+            "profile_id": profile_id,
+            "profile_version": version,
+            "job_requirements": JobRequirements(title="Backend Engineer").model_dump(),
+            "tailored_cv": TailoredCV(
+                headline="Senior Engineer",
+                summary="Pitch.",
+                highlighted_skills=["Python"],
+            ).model_dump(),
+            "validation": (validation or ValidationResult(passed=True)).model_dump(),
+        },
+    )
+    return tailor_id
+
+
+def _mock_chat(monkeypatch, plan):
+    from src.agents import cv_chat, validation as validation_agent
+
+    monkeypatch.setattr(cv_chat, "plan_edits", lambda *a, **k: plan)
+    monkeypatch.setattr(
+        validation_agent, "validate", lambda p, cv: ValidationResult(passed=True)
+    )
+    monkeypatch.setattr(
+        validation_agent,
+        "check_claim",
+        lambda p, c: SimpleNamespace(supported=True, reason=""),
+    )
+
+
+def test_tailor_records_the_profile_version(client, monkeypatch, sample_profile):
+    resp, _ = _tailor(client, monkeypatch, sample_profile, {})
+    assert resp.json()["profile_version"] == 1
+    stored = document_store.load_result(SINGLE_EMAIL, resp.json()["tailor_id"])
+    assert stored["profile_version"] == 1
+
+
+def test_chat_get_starts_a_session(client, sample_profile):
+    tailor_id = _seed_chat_run(sample_profile)
+    body = client.get(f"/tailor/{tailor_id}/chat").json()
+    assert body["draft"]["headline"] == "Senior Engineer"
+    assert body["history"] == [] and body["can_undo"] is False
+    assert body["pins"] == {"experiences": [], "projects": [], "skills": []}
+
+
+def test_chat_404s_without_a_tailoring_result(client):
+    assert client.get("/tailor/nope/chat").status_code == 404
+    assert client.post("/tailor/nope/chat", json={"message": "hi"}).status_code == 404
+
+
+def test_chat_rejects_an_empty_message(client, sample_profile):
+    tailor_id = _seed_chat_run(sample_profile)
+    assert client.post(f"/tailor/{tailor_id}/chat", json={"message": "  "}).status_code == 400
+
+
+def test_chat_turn_applies_edits_and_undo_restores(client, monkeypatch, sample_profile):
+    from src.models.schemas import CVEdit, CVEditPlan
+
+    tailor_id = _seed_chat_run(sample_profile)
+    _mock_chat(
+        monkeypatch,
+        CVEditPlan(
+            reply="Pinned PostgreSQL and retitled.",
+            edits=[
+                CVEdit(op="pin", target="skill", index=1),
+                CVEdit(op="set_headline", text="Data Engineer"),
+            ],
+        ),
+    )
+    body = client.post(f"/tailor/{tailor_id}/chat", json={"message": "pin postgres"}).json()
+    assert body["reply"] == "Pinned PostgreSQL and retitled."
+    assert body["pins"]["skills"] == ["PostgreSQL"]
+    assert body["draft"]["highlighted_skills"] == ["Python", "PostgreSQL"]
+    assert body["draft"]["headline"] == "Data Engineer"
+    assert [t["role"] for t in body["history"]] == ["user", "assistant"]
+    assert body["can_undo"] is True
+
+    undone = client.post(f"/tailor/{tailor_id}/chat/undo").json()
+    assert undone["draft"]["headline"] == "Senior Engineer"
+    assert undone["pins"]["skills"] == []
+    assert client.post(f"/tailor/{tailor_id}/chat/undo").status_code == 409
+
+
+def test_save_cv_as_writes_a_named_file_and_serves_it(
+    client, monkeypatch, sample_profile
+):
+    monkeypatch.setattr(config, "RENDER_PDF", False)
+    tailor_id = _seed_chat_run(sample_profile)
+    resp = client.post(
+        f"/tailor/{tailor_id}/chat/save-cv", json={"filename": "Acme Backend.docx"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["filename"] == "Acme Backend"
+    assert [d["filename"] for d in body["documents"]] == ["Acme Backend.docx"]
+    url = body["documents"][0]["url"]
+    assert url == f"/document/{tailor_id}/saved/Acme%20Backend.docx"
+
+    download = client.get(url)
+    assert download.status_code == 200
+    assert download.content[:2] == b"PK"  # a real .docx (zip)
+
+    # The same name is not silently overwritten…
+    again = client.post(f"/tailor/{tailor_id}/chat/save-cv", json={"filename": "Acme Backend"})
+    assert again.status_code == 409
+    # …unless asked.
+    forced = client.post(
+        f"/tailor/{tailor_id}/chat/save-cv",
+        json={"filename": "Acme Backend", "overwrite": True},
+    )
+    assert forced.status_code == 200
+
+
+def test_save_cv_as_rejects_bad_names_and_unknown_files(client, sample_profile):
+    tailor_id = _seed_chat_run(sample_profile)
+    bad = client.post(f"/tailor/{tailor_id}/chat/save-cv", json={"filename": "../evil"})
+    assert bad.status_code == 400
+    assert client.get(f"/document/{tailor_id}/saved/missing.docx").status_code == 404
+    assert client.get(f"/document/{tailor_id}/saved/notes.txt").status_code == 400
+
+
+def test_save_cv_as_is_gated_on_flags(client, monkeypatch, sample_profile):
+    monkeypatch.setattr(config, "RENDER_PDF", False)
+    flagged = ValidationResult(
+        passed=False,
+        needs_review=True,
+        flags=[ValidationFlag(item="Kubernetes", kind="skill", reason="unsourced")],
+    )
+    tailor_id = _seed_chat_run(sample_profile, validation=flagged)
+    blocked = client.post(f"/tailor/{tailor_id}/chat/save-cv", json={"filename": "cv2"})
+    assert blocked.status_code == 409
+    assert "can't be traced" in blocked.json()["detail"]
+    approved = client.post(
+        f"/tailor/{tailor_id}/chat/save-cv",
+        json={"filename": "cv2", "approve_flagged": True},
+    )
+    assert approved.status_code == 200
+
+
+def test_save_profile_as_creates_a_new_profile_with_pins(
+    client, monkeypatch, sample_profile
+):
+    from src.models.schemas import CVEdit, CVEditPlan
+
+    tailor_id = _seed_chat_run(sample_profile)
+    _mock_chat(
+        monkeypatch,
+        CVEditPlan(reply="Pinned.", edits=[CVEdit(op="pin", target="project", index=0)]),
+    )
+    client.post(f"/tailor/{tailor_id}/chat", json={"message": "pin the backtester"})
+
+    resp = client.post(
+        f"/tailor/{tailor_id}/chat/save-profile", json={"profile_id": "alice-ml"}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"profile_id": "alice-ml", "version": 1}
+    saved = client.get("/profile/alice-ml").json()["profile"]
+    assert saved["pinned"]["projects"] == ["backtester"]
+    # The original is untouched.
+    assert client.get("/profile/base").json()["profile"]["pinned"]["projects"] == []
+
+    assert (
+        client.post(
+            f"/tailor/{tailor_id}/chat/save-profile", json={"profile_id": "alice-ml"}
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            f"/tailor/{tailor_id}/chat/save-profile", json={"profile_id": "bad id!"}
+        ).status_code
+        == 400
+    )

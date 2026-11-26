@@ -290,6 +290,43 @@ written until you have been through the review above — approving is a decision
 you make, never a default. Documents stay downloadable afterwards by the id of
 that tailoring run, so you can come back for the PDF later.
 
+### 5. Refine the CV by chatting (Phase 10)
+
+The **CV chat box is always docked at the bottom-left** of the Builder (collapse
+it with ▾ when it's in the way). It stays greyed out until a tailored CV is ready
+and any flagged claims have been reviewed — while a review is pending the chat
+box says so and points you to **Review before rendering** in the Tailor panel; then type your request there and
+press Enter. The **CV preview opens in a pop-up** on the right and updates after
+every reply — reopen it any time with **Preview & save** in the chat box or
+**Refine with chat** in the Tailor panel. Ask in plain words:
+
+- **"Pin the Acme role" / "the backtester project is important"** — pinned items
+  get a ★ and always stay on the CV, even if you regenerate it.
+- **"Drop the dotfiles project", "add Kafka to the skills", "put projects in
+  order of relevance"** — the assistant picks from what's already in your
+  profile.
+- **"Shorten the summary", "make the headline 'Backend Lead'", "reword the
+  second Acme bullet to lead with the result"** — rewording only; it can't add
+  facts your profile doesn't have.
+- **"Regenerate with more focus on Python"** — re-tailors the whole CV, keeping
+  your pins.
+
+The **Profile** and **Tailor** columns each scroll on their own, so a long profile no longer pushes
+the page down. Every change is checked against your profile again. Anything that can't be
+traced back gets a ⚠ in the preview and the assistant tells you which. **Undo**
+backs out the last change. The chat is saved, so closing the pop-up (or a
+server restart) doesn't lose it.
+
+**Save CV as…** — type a file name (e.g. *Acme backend*) and you get
+*Acme backend.docx* (and a PDF where the server can make one) to download. If
+anything is still flagged you'll need to tick "Approve flagged claims" first. If
+the name is taken you're asked whether to overwrite.
+
+**Save profile as…** — type a new profile name (e.g. *alice-backend*) to save
+your profile *with your pins* as a separate profile. Your original profile is
+left as it was; the new one appears in the profile picker, and CVs tailored from
+it always include the pinned items.
+
 ## Guardrails you can rely on
 
 - No new employers, dates, titles, or skills are ever invented.
@@ -299,6 +336,9 @@ that tailoring run, so you can come back for the PDF later.
   say so. This is now enforced by the pipeline itself, not by the app asking
   nicely: the run physically stops until your decision arrives.
 - A claim you reject is removed from the finished CV, everywhere it appears.
+- The CV chat can only reword or re-select what your profile already says, and
+  every change it makes is re-checked — including a reworded headline or
+  summary.
 
 *(2026-07-21: making the UI dev server's IP and port configurable changed no
 user-facing behaviour — it is a developer setup option, documented in

@@ -150,3 +150,28 @@ def test_cover_letter_degrades_without_skills(monkeypatch, sample_profile):
     )
     assert letter.closing == "Sincerely,"
     assert "You write a cover letter" not in fake.calls[0][0][1]
+
+
+def test_tailor_lists_pins_as_must_includes_and_appends_instructions(
+    monkeypatch, sample_profile
+):
+    """Phase 10: pinned items and chat instructions reach the tailoring prompt."""
+    from src.models.schemas import PinSet
+
+    fake = FakeLLM(_tailored_cv())
+    monkeypatch.setattr(tailoring, "make_llm", lambda model, **kw: fake)
+    pinned = sample_profile.model_copy(update={"pinned": PinSet(projects=["backtester"])})
+    tailoring.tailor(pinned, JobRequirements(title="Backend Engineer"), "lead with Python")
+    user_prompt = fake.calls[0][1][1]
+    assert "PINNED ITEMS" in user_prompt and '"backtester"' in user_prompt
+    assert "ADDITIONAL INSTRUCTIONS" in user_prompt and "lead with Python" in user_prompt
+
+
+def test_tailor_without_pins_or_instructions_adds_no_blocks(monkeypatch, sample_profile):
+    fake = FakeLLM(_tailored_cv())
+    monkeypatch.setattr(tailoring, "make_llm", lambda model, **kw: fake)
+    tailoring.tailor(sample_profile, JobRequirements(title="Backend Engineer"))
+    user_prompt = fake.calls[0][1][1]
+    assert "PINNED ITEMS" not in user_prompt
+    assert "ADDITIONAL INSTRUCTIONS" not in user_prompt
+    assert '"pinned"' not in user_prompt  # internal field kept out of the profile JSON

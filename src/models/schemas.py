@@ -94,6 +94,29 @@ class SourceExtraction(BaseModel):
     certifications: list[str] = Field(default_factory=list)
 
 
+class PinSet(BaseModel):
+    """Profile items the person marked as important (Phase 10, CV chat).
+
+    Keyed by item identity rather than list position, so a pin survives a
+    re-ordered or re-synthesized profile: experiences by ``"<title> at
+    <company>"`` (see :func:`experience_key`), projects and skills by name.
+    Tailoring treats every pinned item as a must-include.
+    """
+
+    experiences: list[str] = Field(default_factory=list)
+    projects: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        """Whether nothing is pinned."""
+        return not (self.experiences or self.projects or self.skills)
+
+
+def experience_key(experience: "Experience") -> str:
+    """Stable identity of an experience for pinning: ``"<title> at <company>"``."""
+    return f"{experience.title} at {experience.company}"
+
+
 class CareerProfile(BaseModel):
     name: str
     headline: str | None = None
@@ -106,6 +129,8 @@ class CareerProfile(BaseModel):
     summary_narrative: str = ""  # 2-3 paragraph human-readable synthesis
     raw_source_map: dict[str, str] = Field(default_factory=dict)  # claim -> source doc id
     conflicts: list[Conflict] = Field(default_factory=list)
+    # Set only by a person (CV chat "Save profile as"), never by an LLM node.
+    pinned: PinSet = Field(default_factory=PinSet)
 
 
 class JobRequirements(BaseModel):
@@ -187,6 +212,78 @@ class ReviewDecision(BaseModel):
     approvals: dict[str, bool] = Field(default_factory=dict)
     approve_all: bool = False
     notes: str = ""
+
+
+# --- CV chat (Phase 10) ------------------------------------------------------
+
+
+class CVEdit(BaseModel):
+    """One edit the chat agent wants applied to the draft CV.
+
+    Index conventions (both shown numbered in the prompt):
+
+    - ``pin`` / ``unpin`` / ``include`` address the **profile** list for
+      ``target`` by ``index``.
+    - ``exclude`` / ``rewrite_bullet`` / ``reorder`` address the **draft CV**
+      list for ``target``.
+    - ``set_headline`` / ``set_summary`` take ``text``; ``regenerate`` re-runs
+      tailoring with ``text`` as extra instructions and every pin as a
+      must-include.
+    """
+
+    op: Literal[
+        "pin",
+        "unpin",
+        "include",
+        "exclude",
+        "set_headline",
+        "set_summary",
+        "rewrite_bullet",
+        "reorder",
+        "regenerate",
+    ]
+    target: Literal["experience", "project", "skill"] | None = None
+    index: int | None = None
+    bullet_index: int | None = None
+    text: str | None = None
+    order: list[int] = Field(default_factory=list)
+
+
+class CVEditPlan(BaseModel):
+    """Structured output of the chat agent: what to say and what to change."""
+
+    reply: str
+    edits: list[CVEdit] = Field(default_factory=list)
+
+
+class ChatTurn(BaseModel):
+    """One message in a CV chat session."""
+
+    role: Literal["user", "assistant"]
+    content: str
+    at: datetime
+
+
+class ChatSnapshot(BaseModel):
+    """The undoable part of a chat session: draft, pins and their validation."""
+
+    draft: TailoredCV
+    pins: PinSet = Field(default_factory=PinSet)
+    validation: ValidationResult
+
+
+class ChatSession(BaseModel):
+    """A CV chat bound to one tailoring run, persisted as ``chat.json``.
+
+    `undo` holds earlier snapshots, newest last, capped by the store.
+    """
+
+    tailor_id: str
+    profile_id: str
+    profile_version: int
+    current: ChatSnapshot
+    history: list[ChatTurn] = Field(default_factory=list)
+    undo: list[ChatSnapshot] = Field(default_factory=list)
 
 
 # --- Accounts & password auth (Phase 7, design doc §14.4) -------------------

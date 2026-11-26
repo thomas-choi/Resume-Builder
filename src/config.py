@@ -70,6 +70,11 @@ VALIDATION_MODEL: str = os.getenv("VALIDATION_MODEL", "claude-sonnet-5")
 # The cover letter reuses the tailoring tier unless overridden — it is the same
 # "re-frame profile facts for one posting" task, under the same no-fabrication rules.
 COVER_LETTER_MODEL: str = os.getenv("COVER_LETTER_MODEL", TAILORING_MODEL)
+# CV chat (Phase 10): turns a person's request into structured CV edits. Same
+# "re-frame profile facts" job as tailoring, so it follows that tier unless set.
+CHAT_MODEL: str = os.getenv("CHAT_MODEL", TAILORING_MODEL)
+# How many recent chat messages are replayed into each chat-agent call.
+CHAT_HISTORY_TURNS: int = int(os.getenv("CHAT_HISTORY_TURNS", "12"))
 
 DATA_DIR: Path = Path(os.getenv("DATA_DIR", "./data"))
 

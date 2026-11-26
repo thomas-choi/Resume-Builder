@@ -60,6 +60,8 @@ VM carry a `# VM:` hint. `tests/unit/test_config.py` fails if the template and
 | `EXTRACTION_MODEL` | no | `claude-haiku-4-5-20251001` | Per-source extraction model |
 | `SYNTHESIS_MODEL` | no | `claude-sonnet-5` | Profile synthesis model |
 | `TAILORING_MODEL` | no | `claude-sonnet-5` | Job analysis + CV tailoring model |
+| `CHAT_MODEL` | no | `TAILORING_MODEL` | CV chat agent (Phase 10) — turns a chat message into structured CV edits; one call per message, plus a tailoring call for "regenerate" and validation calls for changed claims |
+| `CHAT_HISTORY_TURNS` | no | `12` | How many recent chat messages are replayed into each chat-agent call (`0` = none). Higher = better follow-ups, more tokens |
 | `COVER_LETTER_MODEL` | no | `TAILORING_MODEL` | Cover-letter model — same task and same no-fabrication rules as tailoring, so it follows that tier unless set |
 | `VALIDATION_MODEL` | no | `claude-sonnet-5` | Anti-fabrication LLM cross-check (override to `claude-opus-4-8` for max precision) |
 | `REVIEW_MODEL` | no | `VALIDATION_MODEL` | Model that writes the reviewer's brief when a run pauses for human review — it explains that gate's findings, so it follows that tier unless set |
@@ -875,6 +877,19 @@ Each `POST /tailor` execution is likewise tagged with a `tailor_id`:
 | `data/documents/{tailor_id}/cv.docx` / `cv.pdf` | The rendered CV (PDF only when LibreOffice ran) |
 | `data/documents/{tailor_id}/cover-letter.docx` / `.pdf` | The rendered cover letter, when one was requested |
 | `data/documents/{tailor_id}/tailor.json` | The run's tailored CV, validation result and cover letter — always written, even when nothing was rendered |
+| `data/documents/{tailor_id}/chat.json` | The CV chat session (Phase 10): current draft, pins, chat history, undo stack. Written on every chat turn |
+| `data/documents/{tailor_id}/saved/<name>.docx` / `.pdf` | CVs saved from the chat under a person-chosen name |
+
+(With auth enabled every path above sits under the account's root,
+`data/users/{sha256(email)}/…`.)
+
+**Where the chat lives.** `chat.json` is written under `DATA_DIR`, which
+`docker-compose.yml` bind-mounts from the host (`./data:/app/data`). It is
+therefore a plain file in the `./data` folder of whichever machine runs
+`docker compose up` — your local checkout when running locally, the VM's
+deployment folder there — never only inside the container, so it survives
+`docker compose down`/rebuilds. Back it up and purge it with the rest of
+`data/`; it contains the CV text and everything typed into the chat.
 
 - **Retention / privacy:** raw CVs are now **retained** on disk (previously they
   were parsed from a temp file and immediately deleted). Treat `data/sources/`

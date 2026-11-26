@@ -684,6 +684,72 @@ restating third-party recommendations as the candidate's own claims.
 
 ---
 
+### CV chat — refining a tailored CV by conversation (Phase 10, 2026-11-26)
+
+A finished tailoring run can be refined by chat. In the UI (`CvChatModal.tsx`)
+the conversation is a `ChatDock` fixed bottom-left of the Builder — always
+rendered, disabled until `App` holds a finished (not review-paused) run for the
+active profile — and the CV preview + save forms are a `CvChatModal` pop-up
+placed to the right of it (the dock sits above the pop-up's backdrop). Both
+read the same React Query entry `["chat", tailorId]`, so a reply sent from the
+dock redraws the preview without a refetch.
+The design keeps the two properties the rest of the pipeline relies on: **the
+LLM never writes a document directly**, and **every claim that reaches a file
+was checked against the profile**.
+
+**Structured edits, not a rewritten CV.** The chat agent
+(`cv_chat.plan_edits`, `CHAT_MODEL`) sees numbered listings of the profile and
+the draft and answers with a `CVEditPlan`: a reply plus `CVEdit`s
+(`pin`/`unpin`/`include` address profile indices; `exclude`/`rewrite_bullet`/
+`reorder` address draft indices; `set_headline`/`set_summary`; `regenerate`).
+`cv_chat.apply_edits` applies them deterministically to a copy of the draft.
+Content can enter the draft only by being copied verbatim from the profile,
+re-tailored from it (`tailoring.tailor(profile_with_pins, requirements,
+instructions)`), or reworded — and a bad edit is skipped and reported, never
+guessed at. `ensure_pins` then restores any pinned item a regenerate dropped:
+the prompt asks the model to keep pins, the code guarantees it.
+
+**Validation per turn.** `validate_draft` re-runs `validation.validate` when the
+draft content changed (a pin of an item already on the CV changes nothing to
+check). The base gate does not cover the headline/summary, which the chat can
+reword, so a changed headline/summary is LLM-checked with
+`validation.check_claim` and flagged as kind `headline`/`summary`. "Save CV as"
+is gated on those flags exactly like `/tailor` rendering (`approve_flagged`).
+
+```mermaid
+flowchart LR
+    START --> interpret_request -->|CVEditPlan| apply_edits
+    apply_edits -->|"draft/pins changed?"| validate_draft
+    validate_draft -->|"content unchanged: reuse last result"| compose_reply
+    validate_draft -->|"changed: validate + check headline/summary"| compose_reply
+    compose_reply --> END
+```
+
+**Memory is the session file, not a checkpointer.** One graph invocation is
+one turn. `cv_chat.run_turn` loads `chat.json` (draft, pins, validation,
+history, undo stack capped at 20), threads it in as state, and writes the
+result back. A LangGraph `MemorySaver` would lose a chat on restart — the
+weakness already documented for the review checkpoint — so the chat
+deliberately does not use one. The session starts from the run's `tailor.json`;
+`_tailor_response` now records `profile_version` so later edits are checked
+against the exact profile version that was tailored.
+
+**Pins on the profile.** `CareerProfile.pinned: PinSet` keys items by identity
+(`"<title> at <company>"`, project/skill name) rather than list position, so a
+pin survives re-ordering. Only a person sets it: synthesis clears whatever the
+model emits, and "Save profile as" (`POST /tailor/{id}/chat/save-profile`)
+writes the source profile + the chat's pins to a **new** id (409 if taken),
+never over the original. `tailoring.tailor` appends a `PINNED ITEMS` block when
+pins exist and keeps `pinned` out of the profile JSON it sends.
+
+**Saved CVs.** `document_store.saved_path` resolves a person-chosen name
+(`[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}`, no `..`, trailing extension dropped)
+inside `documents/{tailor_id}/saved/`, with the usual `config.within`
+containment check; `GET /document/{tailor_id}/saved/{filename}` serves it.
+Existing names need `overwrite`. All chat routes resolve under the caller's
+user root, so another account's `tailor_id` is a 404 (covered in
+`test_isolation.py`).
+
 ## 10. Tech stack (matches your FUND stack)
 
 - **Orchestration:** LangGraph `StateGraph`, one node per agent above, shared Pydantic state object.

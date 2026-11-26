@@ -20,6 +20,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { listProfiles } from "./lib/api";
+import type { TailorResponse } from "./lib/types";
+import { ChatDock, CvChatModal } from "./panels/CvChatModal";
 import { ProfilePanel } from "./panels/ProfilePanel";
 import { SourcesPanel } from "./panels/SourcesPanel";
 import { TailorPanel } from "./panels/TailorPanel";
@@ -33,6 +35,15 @@ export function App() {
   const [selectedId, setSelectedId] = useState("");
   const [sessionKey, setSessionKey] = useState(0);
   const [view, setView] = useState<View>("builder");
+  // The run the chat dock talks about, tagged with the downstream key it was
+  // produced under — a new profile or "Clear everything" orphans it.
+  const [chatRun, setChatRun] = useState<{
+    key: string;
+    tailorId: string;
+    /** Flagged items a paused run is waiting on; the chat opens once answered. */
+    pendingReview: number;
+  } | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   // The picker lists the signed-in user's profiles. It is refreshed after an
   // ingest (a newly built profile must appear) via query invalidation.
@@ -66,6 +77,23 @@ export function App() {
   }
 
   const downstreamKey = `${sessionKey}:${profileId ?? ""}`;
+  // A run still paused for review is not chattable: the chat starts from what
+  // survived the review.
+  const currentRun = chatRun?.key === downstreamKey ? chatRun : null;
+  const chatTailorId = currentRun && !currentRun.pendingReview ? currentRun.tailorId : null;
+  const chatHint = currentRun?.pendingReview
+    ? `Your tailored CV has ${currentRun.pendingReview} flagged claim(s) waiting for review. ` +
+      "Answer “Review before rendering” in the Tailor panel — the chat opens as soon as you submit."
+    : undefined;
+
+  function onTailored(result: TailorResponse) {
+    setPreviewOpen(false);
+    setChatRun({
+      key: downstreamKey,
+      tailorId: result.tailor_id,
+      pendingReview: result.review_required ? (result.review?.items.length ?? 1) : 0,
+    });
+  }
 
   return (
     <div className="app">
@@ -131,8 +159,23 @@ export function App() {
       <main>
         <SourcesPanel key={`sources-${sessionKey}`} onIngested={activateProfile} />
         <ProfilePanel key={`profile-${downstreamKey}`} profileId={profileId} />
-        <TailorPanel key={`tailor-${downstreamKey}`} profileId={profileId} />
+        <TailorPanel
+          key={`tailor-${downstreamKey}`}
+          profileId={profileId}
+          onTailored={onTailored}
+          onOpenChat={() => setPreviewOpen(true)}
+        />
       </main>
+      )}
+      {view === "builder" && (
+        <ChatDock
+          tailorId={chatTailorId}
+          hint={chatHint}
+          onOpenPreview={() => setPreviewOpen(true)}
+        />
+      )}
+      {view === "builder" && previewOpen && chatTailorId && (
+        <CvChatModal tailorId={chatTailorId} onClose={() => setPreviewOpen(false)} />
       )}
     </div>
   );
