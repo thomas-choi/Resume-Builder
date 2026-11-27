@@ -296,3 +296,30 @@ def test_cv_chat_is_isolated_per_account(app_client, two_accounts, sample_profil
         ).status_code
         == 404
     )
+
+
+# --------------------------------------------------------------------------
+# Profile chat (Phase 11): a profile's chat belongs to the profile's owner
+# --------------------------------------------------------------------------
+
+
+def test_profile_chat_is_isolated_per_account(app_client, two_accounts, sample_profile):
+    a_cookie, b_cookie = two_accounts
+    profile_store.save_profile("a@example.com", sample_profile, "pa")
+    _cookie(app_client, a_cookie)
+    assert app_client.get("/profile/pa/chat").status_code == 200
+
+    _cookie(app_client, b_cookie)
+    assert app_client.get("/profile/pa/chat").status_code == 404
+    assert app_client.post("/profile/pa/chat", json={"message": "hi"}).status_code == 404
+    assert app_client.post("/profile/pa/chat/undo").status_code == 404
+    assert (
+        app_client.put("/profile/pa/chat/selection", json={"excluded": {}}).status_code == 404
+    )
+    assert (
+        app_client.post(
+            "/profile/pa/chat/save-profile", json={"profile_id": "stolen"}
+        ).status_code
+        == 404
+    )
+    assert profile_store.latest_version("b@example.com", "stolen") == 0

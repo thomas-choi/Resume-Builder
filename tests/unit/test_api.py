@@ -1171,3 +1171,109 @@ def test_save_profile_as_creates_a_new_profile_with_pins(
         ).status_code
         == 400
     )
+
+
+# --- Profile chat (Phase 11) ----------------------------------------------------
+
+
+def _mock_profile_chat(monkeypatch, plan=None):
+    """Mock the profile chat agent; with no plan, any LLM call fails the test."""
+    from src.agents import profile_chat
+
+    def plan_edits(*args, **kwargs):
+        assert plan is not None, "unexpected LLM call"
+        return plan
+
+    monkeypatch.setattr(profile_chat, "plan_edits", plan_edits)
+
+
+def test_profile_chat_get_starts_a_session(client, sample_profile):
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    body = client.get("/profile/base/chat").json()
+    assert body["profile_id"] == "base"
+    assert body["profile_version"] == 1
+    assert body["excluded"] == {}
+    assert body["keys"]["skill"] == ["Python", "PostgreSQL"]
+    assert body["keys"]["experience"] == ["Senior Engineer at Acme Corp"]
+    assert body["history"] == []
+    assert body["can_undo"] is False
+
+
+def test_profile_chat_404s_and_400s(client, sample_profile):
+    assert client.get("/profile/nope/chat").status_code == 404
+    assert client.post("/profile/nope/chat", json={"message": "hi"}).status_code == 404
+    assert client.get("/profile/bad id!/chat").status_code == 400
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    assert client.post("/profile/base/chat", json={"message": " "}).status_code == 400
+
+
+def test_profile_chat_turn_applies_edits_and_undo_restores(client, monkeypatch, sample_profile):
+    from src.models.schemas import ProfileEdit, ProfileEditPlan
+
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    _mock_profile_chat(
+        monkeypatch,
+        ProfileEditPlan(
+            reply="Kept only Python.",
+            edits=[ProfileEdit(op="select_only", section="skill", indices=[0])],
+        ),
+    )
+    body = client.post("/profile/base/chat", json={"message": "only python"}).json()
+    assert body["reply"] == "Kept only Python."
+    assert body["excluded"] == {"skill": ["PostgreSQL"]}
+    assert body["can_undo"] is True
+    assert [t["role"] for t in body["history"]] == ["user", "assistant"]
+
+    undone = client.post("/profile/base/chat/undo").json()
+    assert undone["excluded"] == {}
+    assert client.post("/profile/base/chat/undo").status_code == 409
+
+
+def test_profile_selection_by_hand_makes_no_llm_call(client, monkeypatch, sample_profile):
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    _mock_profile_chat(monkeypatch)  # any plan_edits call would fail
+    resp = client.put(
+        "/profile/base/chat/selection",
+        json={"excluded": {"skill": ["PostgreSQL", "NotASkill"]}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["excluded"] == {"skill": ["PostgreSQL"]}
+    assert resp.json()["can_undo"] is True
+    bad = client.put("/profile/base/chat/selection", json={"excluded": {"hobby": ["x"]}})
+    assert bad.status_code == 422
+
+
+def test_save_selection_creates_a_trimmed_profile(client, sample_profile):
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    client.put("/profile/base/chat/selection", json={"excluded": {"skill": ["PostgreSQL"]}})
+
+    resp = client.post("/profile/base/chat/save-profile", json={"profile_id": "alice-py"})
+    assert resp.status_code == 200
+    assert resp.json() == {"profile_id": "alice-py", "version": 1}
+    saved = client.get("/profile/alice-py").json()["profile"]
+    assert [s["name"] for s in saved["skills"]] == ["Python"]
+    # The source profile is untouched.
+    original = client.get("/profile/base").json()["profile"]
+    assert [s["name"] for s in original["skills"]] == ["Python", "PostgreSQL"]
+
+    taken = client.post("/profile/base/chat/save-profile", json={"profile_id": "alice-py"})
+    assert taken.status_code == 409
+    bad = client.post("/profile/base/chat/save-profile", json={"profile_id": "bad id!"})
+    assert bad.status_code == 400
+
+
+def test_save_selection_refuses_an_empty_profile(client, sample_profile):
+    profile_store.save_profile(SINGLE_EMAIL, sample_profile, "base")
+    client.put(
+        "/profile/base/chat/selection",
+        json={
+            "excluded": {
+                "experience": ["Senior Engineer at Acme Corp"],
+                "project": ["backtester"],
+                "skill": ["Python", "PostgreSQL"],
+            }
+        },
+    )
+    resp = client.post("/profile/base/chat/save-profile", json={"profile_id": "empty"})
+    assert resp.status_code == 400
+    assert profile_store.latest_version(SINGLE_EMAIL, "empty") == 0

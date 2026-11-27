@@ -21,7 +21,7 @@ import { useState } from "react";
 
 import { listProfiles } from "./lib/api";
 import type { TailorResponse } from "./lib/types";
-import { ChatDock, CvChatModal } from "./panels/CvChatModal";
+import { ChatDock } from "./panels/ChatDock";
 import { ProfilePanel } from "./panels/ProfilePanel";
 import { SourcesPanel } from "./panels/SourcesPanel";
 import { TailorPanel } from "./panels/TailorPanel";
@@ -43,7 +43,6 @@ export function App() {
     /** Flagged items a paused run is waiting on; the chat opens once answered. */
     pendingReview: number;
   } | null>(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
 
   // The picker lists the signed-in user's profiles. It is refreshed after an
   // ingest (a newly built profile must appear) via query invalidation.
@@ -87,7 +86,6 @@ export function App() {
     : undefined;
 
   function onTailored(result: TailorResponse) {
-    setPreviewOpen(false);
     setChatRun({
       key: downstreamKey,
       tailorId: result.tailor_id,
@@ -163,19 +161,18 @@ export function App() {
           key={`tailor-${downstreamKey}`}
           profileId={profileId}
           onTailored={onTailored}
-          onOpenChat={() => setPreviewOpen(true)}
         />
       </main>
       )}
       {view === "builder" && (
+        // Keyed on the downstream key so a new profile (or "Clear everything")
+        // starts the dock fresh — no half-typed message aimed at the old one.
         <ChatDock
+          key={`chat-${downstreamKey}`}
+          profileId={profileId}
           tailorId={chatTailorId}
           hint={chatHint}
-          onOpenPreview={() => setPreviewOpen(true)}
         />
-      )}
-      {view === "builder" && previewOpen && chatTailorId && (
-        <CvChatModal tailorId={chatTailorId} onClose={() => setPreviewOpen(false)} />
       )}
     </div>
   );

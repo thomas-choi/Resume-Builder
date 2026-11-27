@@ -17,13 +17,16 @@ from langgraph.types import Command
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from src.agents import cv_chat
+from src.agents import cv_chat, profile_chat
 from src.agents.ingestion_graph import build_ingestion_graph
 from src.agents.tailoring_graph import build_tailoring_graph
 from src.api.deps import current_user
 from src.models.schemas import (
+    PROFILE_SECTIONS,
     CareerProfile,
     ChatSession,
+    ProfileChatSession,
+    ProfileSelection,
     ReviewDecision,
     SourceDocument,
     User,
@@ -960,6 +963,125 @@ def save_chat_profile(
         "cv_chat: tailor %s saved profile %s as %s", tailor_id, session.profile_id, new_id
     )
     return {"profile_id": profile_id, "version": version}
+
+
+# --- Profile chat (Phase 11) ---------------------------------------------------
+#
+# A chat bound to one profile (`profiles/<id>/chat.json`, always the latest
+# version). It only ticks/unticks items for "Save selection as new profile";
+# another account's profile id is simply not found (404).
+
+
+def _profile_chat_view(session: ProfileChatSession, profile: CareerProfile) -> dict:
+    """The client-facing shape of a profile chat (the undo stack stays server-side)."""
+    return {
+        "profile_id": session.profile_id,
+        "profile_version": session.profile_version,
+        "excluded": session.selection.model_dump()["excluded"],
+        "keys": {
+            section: profile_chat.section_keys(profile, section)
+            for section in PROFILE_SECTIONS
+        },
+        "history": [turn.model_dump(mode="json") for turn in session.history],
+        "can_undo": bool(session.undo),
+    }
+
+
+def _load_profile_chat_or_404(email: str, profile_id: str) -> tuple:
+    try:
+        return profile_chat.load_session(email, profile_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/profile/{profile_id}/chat")
+def get_profile_chat(profile_id: str, user: User = Depends(current_user)) -> dict:
+    """Open (or start) the chat for a profile: its selection and history.
+
+    Raises:
+        HTTPException: 400 bad id; 404 unknown (or another account's) profile.
+    """
+    profile_id = _validate_profile_id(profile_id)
+    return _profile_chat_view(*_load_profile_chat_or_404(user.email, profile_id))
+
+
+@router.post("/profile/{profile_id}/chat")
+async def post_profile_chat(
+    profile_id: str, body: ChatMessage, user: User = Depends(current_user)
+) -> dict:
+    """Send one message; the agent ticks/unticks profile items and replies."""
+    email = user.email
+    profile_id = _validate_profile_id(profile_id)
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "message must not be empty")
+    _load_profile_chat_or_404(email, profile_id)  # 404 before spending an LLM call
+    set_user(auth_store.uid(email))
+
+    def run() -> tuple:
+        set_user(auth_store.uid(email))
+        return profile_chat.run_turn(email, profile_id, message)
+
+    session, profile, reply = await anyio.to_thread.run_sync(run)
+    return {"reply": reply, **_profile_chat_view(session, profile)}
+
+
+@router.put("/profile/{profile_id}/chat/selection")
+def put_profile_selection(
+    profile_id: str, body: ProfileSelection, user: User = Depends(current_user)
+) -> dict:
+    """Replace the selection by hand (checkboxes) — no LLM call; undoable.
+
+    Keys the profile does not have are dropped.
+    """
+    email = user.email
+    profile_id = _validate_profile_id(profile_id)
+    _load_profile_chat_or_404(email, profile_id)
+    session, profile = profile_chat.set_selection(email, profile_id, body.excluded)
+    return _profile_chat_view(session, profile)
+
+
+@router.post("/profile/{profile_id}/chat/undo")
+def undo_profile_chat(profile_id: str, user: User = Depends(current_user)) -> dict:
+    """Restore the selection as it was before the last change.
+
+    Raises:
+        HTTPException: 404 unknown profile; 409 nothing to undo.
+    """
+    email = user.email
+    profile_id = _validate_profile_id(profile_id)
+    _load_profile_chat_or_404(email, profile_id)
+    try:
+        session, profile = profile_chat.undo_turn(email, profile_id)
+    except profile_chat.ProfileChatError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _profile_chat_view(session, profile)
+
+
+@router.post("/profile/{profile_id}/chat/save-profile")
+def save_profile_selection(
+    profile_id: str, body: SaveProfileRequest, user: User = Depends(current_user)
+) -> dict:
+    """Save only the ticked items of the profile as a NEW profile.
+
+    The source profile is untouched; pins on items left out are dropped.
+
+    Raises:
+        HTTPException: 400 bad id or nothing ticked; 404 unknown profile;
+            409 id already taken.
+    """
+    email = user.email
+    profile_id = _validate_profile_id(profile_id)
+    new_id = _validate_profile_id(body.profile_id)
+    session, profile = _load_profile_chat_or_404(email, profile_id)
+    if profile_store.latest_version(email, new_id) != 0:
+        raise HTTPException(409, f"a profile named {new_id!r} already exists")
+    subset = profile_chat.subset_profile(profile, session.selection)
+    if not (subset.experiences or subset.projects or subset.skills):
+        raise HTTPException(400, "nothing is ticked — keep at least one experience, project or skill")
+    saved_id, version = profile_store.save_profile(email, subset, new_id)
+    logger.info("profile_chat: saved selection of %s as %s", profile_id, new_id)
+    return {"profile_id": saved_id, "version": version}
 
 
 @router.get("/document/{tailor_id}/saved/{filename}")

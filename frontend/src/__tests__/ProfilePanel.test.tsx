@@ -6,7 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProfilePanel } from "../panels/ProfilePanel";
 import * as api from "../lib/api";
-import { profileFixture, projectFixture, renderWithClient } from "./testUtils";
+import {
+  profileChatFixture,
+  profileFixture,
+  projectFixture,
+  renderWithClient,
+} from "./testUtils";
 
 describe("ProfilePanel", () => {
   /** Serve a specific profile from the mocked API for one test. */
@@ -21,6 +26,7 @@ describe("ProfilePanel", () => {
   beforeEach(() => {
     serve(profileFixture());
     vi.spyOn(api, "putProfile").mockResolvedValue({ profile_id: "alice", version: 3 });
+    vi.spyOn(api, "getProfileChat").mockResolvedValue(profileChatFixture());
   });
   afterEach(() => vi.restoreAllMocks());
 
@@ -195,5 +201,56 @@ describe("ProfilePanel", () => {
     await user.click(within(banner).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(vi.mocked(api.getProfile)).toHaveBeenCalledTimes(3);
+  });
+
+  // --- Selection (Phase 11) -------------------------------------------------
+
+  it("ticks every item by default and unticks one through the API", async () => {
+    vi.spyOn(api, "putProfileSelection").mockResolvedValue(
+      profileChatFixture({ excluded: { skill: ["Python"] }, can_undo: true }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(<ProfilePanel profileId="alice" />);
+
+    const python = await screen.findByRole("checkbox", { name: "Keep Python" });
+    expect(python).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "Keep Senior Engineer at Acme Corp" }),
+    ).toBeChecked();
+    expect(screen.getByText(/2 of 2 items ticked/)).toBeInTheDocument();
+
+    await user.click(python);
+    expect(api.putProfileSelection).toHaveBeenCalledWith("alice", { skill: ["Python"] });
+    await waitFor(() => expect(python).not.toBeChecked());
+    expect(screen.getByText(/1 of 2 items ticked/)).toBeInTheDocument();
+  });
+
+  it("draws the chat's unticked items as unchecked", async () => {
+    vi.mocked(api.getProfileChat).mockResolvedValue(
+      profileChatFixture({ excluded: { experience: ["Senior Engineer at Acme Corp"] } }),
+    );
+    renderWithClient(<ProfilePanel profileId="alice" />);
+    const acme = await screen.findByRole("checkbox", {
+      name: "Keep Senior Engineer at Acme Corp",
+    });
+    await waitFor(() => expect(acme).not.toBeChecked());
+    expect(acme.closest("li")).toHaveClass("excluded");
+  });
+
+  it("saves the ticked items as a new profile", async () => {
+    vi.spyOn(api, "saveProfileSelection").mockResolvedValue({
+      profile_id: "alice-py",
+      version: 1,
+    });
+    const user = userEvent.setup();
+    renderWithClient(<ProfilePanel profileId="alice" />);
+
+    const save = await screen.findByRole("button", { name: "Save selection" });
+    expect(save).toBeDisabled();
+    await user.type(screen.getByLabelText("Save selection as new profile"), "alice-py");
+    await user.click(save);
+
+    expect(api.saveProfileSelection).toHaveBeenCalledWith("alice", "alice-py");
+    expect(await screen.findByText(/as profile/)).toHaveTextContent("alice-py");
   });
 });

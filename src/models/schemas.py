@@ -286,6 +286,71 @@ class ChatSession(BaseModel):
     undo: list[ChatSnapshot] = Field(default_factory=list)
 
 
+# --- Profile chat (Phase 11) -------------------------------------------------
+
+ProfileSection = Literal["experience", "project", "skill", "education", "certification"]
+
+PROFILE_SECTIONS: tuple[str, ...] = (
+    "experience",
+    "project",
+    "skill",
+    "education",
+    "certification",
+)
+
+
+class ProfileSelection(BaseModel):
+    """Which profile items are ticked for "Save selection as new profile".
+
+    Stores the **unticked** (excluded) item keys per section, so an item that
+    appears later (a new profile version) starts out ticked. Keys are item
+    identities, not positions — see :func:`src.agents.profile_chat.item_key`.
+    """
+
+    excluded: dict[ProfileSection, list[str]] = Field(default_factory=dict)
+
+    def is_excluded(self, section: str, key: str) -> bool:
+        """Whether the item with ``key`` in ``section`` is unticked."""
+        return key in self.excluded.get(section, [])
+
+
+class ProfileEdit(BaseModel):
+    """One selection change the profile chat agent wants applied.
+
+    ``indices`` are the bracketed PROFILE positions in the prompt listing for
+    ``section``.
+
+    - ``select`` / ``deselect``: tick / untick the listed items.
+    - ``select_only``: tick exactly the listed items in ``section``, untick the rest.
+    - ``select_all`` / ``deselect_all``: the whole section (``indices`` ignored).
+    """
+
+    op: Literal["select", "deselect", "select_only", "select_all", "deselect_all"]
+    section: ProfileSection
+    indices: list[int] = Field(default_factory=list)
+
+
+class ProfileEditPlan(BaseModel):
+    """Structured output of the profile chat agent."""
+
+    reply: str
+    edits: list[ProfileEdit] = Field(default_factory=list)
+
+
+class ProfileChatSession(BaseModel):
+    """A chat bound to one profile, persisted as ``profiles/<id>/chat.json``.
+
+    It always works on the profile's latest version; `profile_version` records
+    the version last seen. `undo` holds earlier selections, newest last.
+    """
+
+    profile_id: str
+    profile_version: int
+    selection: ProfileSelection = Field(default_factory=ProfileSelection)
+    history: list[ChatTurn] = Field(default_factory=list)
+    undo: list[ProfileSelection] = Field(default_factory=list)
+
+
 # --- Accounts & password auth (Phase 7, design doc §14.4) -------------------
 #
 # The normalized email is the user-id (R4); the on-disk handle is sha256(email)

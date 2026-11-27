@@ -204,3 +204,22 @@ export interface SavedCvResponse {
   filename: string;
   documents: RenderedDocument[];
 }
+
+/** A Profile section the profile chat (Phase 11) can tick/untick items in. */
+export type ProfileSection = "experience" | "project" | "skill" | "education" | "certification";
+
+/** GET/POST /profile/{id}/chat — the profile chat as the client sees it. */
+export interface ProfileChatView {
+  profile_id: string;
+  profile_version: number;
+  /** Unticked item keys per section (ticked is the default). */
+  excluded: Partial<Record<ProfileSection, string[]>>;
+  /** Each item's key, in profile order — checkbox i belongs to keys[section][i]. */
+  keys: Record<ProfileSection, string[]>;
+  history: ChatTurn[];
+  can_undo: boolean;
+}
+
+export interface ProfileChatReply extends ProfileChatView {
+  reply: string;
+}

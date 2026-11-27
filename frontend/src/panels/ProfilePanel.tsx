@@ -1,10 +1,28 @@
-/** Panel 2 — review and edit the synthesized profile, resolve its conflicts. */
+/**
+ * Panel 2 — review and edit the synthesized profile, resolve its conflicts, and
+ * tick which items to keep in a new, trimmed profile (Phase 11).
+ *
+ * The ticks live server-side in the profile chat session, so the chat dock and
+ * the checkboxes here edit the same selection.
+ */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { getProfile, putProfile } from "../lib/api";
-import type { CareerProfile, ProfileResponse } from "../lib/types";
+import { getProfile, putProfile, putProfileSelection, saveProfileSelection } from "../lib/api";
+import {
+  isTicked,
+  profileChatKey,
+  tickCounts,
+  useProfileChat,
+  withTick,
+} from "../lib/chatQueries";
+import type {
+  CareerProfile,
+  ProfileChatView,
+  ProfileResponse,
+  ProfileSection,
+} from "../lib/types";
 
 /** Entries of a long list shown before the reader asks for the rest. */
 const PREVIEW_LIMIT = 10;
@@ -67,7 +85,7 @@ const EDUCATION_KEYS = [
  * guarantees no field set — so the familiar keys are drawn first and whatever
  * else the entry happens to carry is listed as-is rather than silently dropped.
  */
-function EducationEntry({ entry }: { entry: Record<string, unknown> }) {
+function EducationEntry({ entry, tick }: { entry: Record<string, unknown>; tick: ReactNode }) {
   const headline = EDUCATION_KEYS.map((key) => asText(entry[key]))
     .filter(Boolean)
     .join(" · ");
@@ -76,7 +94,10 @@ function EducationEntry({ entry }: { entry: Record<string, unknown> }) {
   );
   return (
     <li>
-      <p>{headline || "(no details)"}</p>
+      <p>
+        {tick}
+        {headline || "(no details)"}
+      </p>
       {rest.length > 0 && (
         <p className="muted">
           {rest.map(([key, value]) => `${key}: ${asText(value)}`).join(" · ")}
@@ -108,7 +129,24 @@ export function ProfilePanel({ profileId }: Props) {
 
   const save = useMutation({
     mutationFn: () => putProfile(profileId as string, draft as CareerProfile),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["profile", profileId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["profile", profileId] });
+      // The selection follows the latest version.
+      queryClient.invalidateQueries({ queryKey: profileChatKey(profileId as string) });
+    },
+  });
+
+  const selection = useProfileChat(profileId);
+  const view = selection.data;
+  const [newProfileId, setNewProfileId] = useState("");
+  const toggle = useMutation({
+    mutationFn: (excluded: ProfileChatView["excluded"]) =>
+      putProfileSelection(profileId as string, excluded),
+    onSuccess: (next) => queryClient.setQueryData(profileChatKey(next.profile_id), next),
+  });
+  const saveSelection = useMutation({
+    mutationFn: () => saveProfileSelection(profileId as string, newProfileId.trim()),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["profiles"] }),
   });
 
   if (!profileId) {
@@ -142,6 +180,23 @@ export function ProfilePanel({ profileId }: Props) {
   }
 
   const unresolved = draft.conflicts.filter((conflict) => conflict.resolution === null);
+
+  /** The keep-checkbox for one item (nothing until the selection has loaded). */
+  const tick = (section: ProfileSection, index: number, label: string) =>
+    view ? (
+      <input
+        type="checkbox"
+        className="tick"
+        aria-label={`Keep ${label}`}
+        checked={isTicked(view, section, index)}
+        disabled={toggle.isPending}
+        onChange={(event) => toggle.mutate(withTick(view, section, index, event.target.checked))}
+      />
+    ) : null;
+  const rowClass = (section: ProfileSection, index: number, base = "") =>
+    [base, view && !isTicked(view, section, index) ? "excluded" : ""].filter(Boolean).join(" ") ||
+    undefined;
+  const [ticked, total] = view ? tickCounts(view) : [0, 0];
 
   const resolveConflict = (index: number, value: string | null) =>
     setDraft({
@@ -228,8 +283,12 @@ export function ProfilePanel({ profileId }: Props) {
       <h3>Experience</h3>
       <ul className="entries">
         {draft.experiences.map((experience, index) => (
-          <li key={`${experience.company}-${experience.title}-${index}`}>
+          <li
+            key={`${experience.company}-${experience.title}-${index}`}
+            className={rowClass("experience", index)}
+          >
             <p>
+              {tick("experience", index, `${experience.title} at ${experience.company}`)}
               <strong>{experience.title}</strong> · {experience.company}{" "}
               <span className="muted">
                 {experience.start_date} – {experience.end_date ?? "present"} · {experience.source}
@@ -252,8 +311,9 @@ export function ProfilePanel({ profileId }: Props) {
           label="Projects"
           items={draft.projects}
           renderItem={(project, index) => (
-            <li key={`${project.name}-${index}`} className="project">
+            <li key={`${project.name}-${index}`} className={rowClass("project", index, "project")}>
               <p>
+                {tick("project", index, project.name)}
                 <strong>
                   {project.url ? (
                     // Repo links open away from the review screen, which must
@@ -283,12 +343,31 @@ export function ProfilePanel({ profileId }: Props) {
         <ExpandableList
           label="Education"
           items={draft.education}
-          renderItem={(entry, index) => <EducationEntry key={index} entry={entry} />}
+          renderItem={(entry, index) => (
+            <EducationEntry
+              key={index}
+              entry={entry}
+              tick={tick("education", index, view?.keys.education[index] ?? `education ${index + 1}`)}
+            />
+          )}
         />
       )}
 
       <h3>Skills</h3>
-      <p>{draft.skills.map((skill) => skill.name).join(", ") || "—"}</p>
+      {draft.skills.length === 0 ? (
+        <p>—</p>
+      ) : (
+        <ul className="chips" aria-label="Skills">
+          {draft.skills.map((skill, index) => (
+            <li key={`${skill.name}-${index}`} className={rowClass("skill", index)}>
+              <label>
+                {tick("skill", index, skill.name)}
+                {skill.name}
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <h3>Certifications</h3>
       {draft.certifications.length === 0 ? (
@@ -298,7 +377,10 @@ export function ProfilePanel({ profileId }: Props) {
           label="Certifications"
           items={draft.certifications}
           renderItem={(certification, index) => (
-            <li key={`${certification}-${index}`}>{certification}</li>
+            <li key={`${certification}-${index}`} className={rowClass("certification", index)}>
+              {tick("certification", index, certification)}
+              {certification}
+            </li>
           )}
         />
       )}
@@ -308,6 +390,56 @@ export function ProfilePanel({ profileId }: Props) {
       </button>
       {save.isError && <p role="alert">Save failed: {(save.error as Error).message}</p>}
       {save.isSuccess && <p className="ok">Saved as v{save.data.version}.</p>}
+
+      <section className="selection" aria-label="Selection">
+        <h3>Selection</h3>
+        {selection.isError && (
+          <p role="alert">
+            Could not load the selection: {(selection.error as Error).message}
+          </p>
+        )}
+        {view && (
+          <>
+            <p className="muted">
+              {ticked} of {total} items ticked. Untick items here, or ask the chat
+              (e.g. “keep only my Python projects”), then save the ticked items as a
+              new profile. This profile is not changed.
+            </p>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveSelection.mutate();
+              }}
+            >
+              <label htmlFor="selection-name">Save selection as new profile</label>
+              <input
+                id="selection-name"
+                value={newProfileId}
+                placeholder="e.g. alice-python"
+                onChange={(event) => setNewProfileId(event.target.value)}
+              />
+              <button
+                type="submit"
+                disabled={!newProfileId.trim() || ticked === 0 || saveSelection.isPending}
+              >
+                {saveSelection.isPending ? "Saving…" : "Save selection"}
+              </button>
+            </form>
+            {toggle.isError && (
+              <p role="alert">Could not update the selection: {toggle.error.message}</p>
+            )}
+            {saveSelection.isError && (
+              <p role="alert">Selection save failed: {saveSelection.error.message}</p>
+            )}
+            {saveSelection.isSuccess && (
+              <p className="ok">
+                Saved {ticked} item(s) as profile <strong>{saveSelection.data.profile_id}</strong>{" "}
+                — load it from the picker above.
+              </p>
+            )}
+          </>
+        )}
+      </section>
     </section>
   );
 }

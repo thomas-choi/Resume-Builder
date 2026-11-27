@@ -817,6 +817,82 @@ Downloads a CV saved by `save-cv` (`filename` includes `.docx` or `.pdf`).
 `GET/PUT /profile/{id}` carry it unchanged. The synthesis model can never set
 it — only a person, through "Save profile as".
 
+## Profile chat (Phase 11)
+
+A chat bound to one **profile** (not a tailoring run), so it works as soon as a
+profile exists. It only **ticks/unticks** existing profile items for "Save
+selection as new profile" — it never writes or rewords text, so no
+anti-fabrication check runs. The session is stored as
+`profiles/{profile_id}/chat.json` (not a version: `GET /profile/{id}` and its
+`versions` list ignore it) and always works on the profile's **latest**
+version; when a new version is saved, choices for items it still has are kept.
+Every route answers **400** for a malformed id and **404** for an unknown — or
+another account's — profile.
+
+**Session object** (returned by every route below):
+
+```json
+{
+  "profile_id": "alice", "profile_version": 3,
+  "excluded": {"project": ["dotfiles"], "skill": ["Kafka"]},
+  "keys": {
+    "experience": ["Senior Engineer at Acme Corp", "Engineer at Globex"],
+    "project": ["backtester", "dotfiles"],
+    "skill": ["Python", "Kafka"],
+    "education": ["BSc · State U"],
+    "certification": ["AWS SAA"]
+  },
+  "history": [{"role": "user"|"assistant", "content": "…", "at": "ISO-8601"}],
+  "can_undo": true
+}
+```
+
+`excluded` lists the **unticked** item keys per section (everything else is
+ticked, so a newly added item starts ticked). `keys` gives every item's key in
+profile order — the checkbox for item *i* of a section is `keys[section][i]`.
+Keys are identities: `"<title> at <company>"` for experiences, the name for
+projects and skills, the text for certifications, and for education the entry's
+`degree · field · school …` values (its JSON when it has none of them).
+
+### GET /profile/{profile_id}/chat
+
+Opens the chat, starting it (everything ticked) on first call.
+
+### POST /profile/{profile_id}/chat
+
+**Body:** `{"message": "keep only my Python projects"}` (blank → 400).
+
+**Response 200:** `{"reply": "…", …session}`. The chat model (`CHAT_MODEL`)
+returns `ProfileEdit`s — `select`/`deselect` (listed indices), `select_only`
+(tick exactly these in the section), `select_all`/`deselect_all` — each with a
+`section` of `experience | project | skill | education | certification`. They are
+applied deterministically; an out-of-range index is skipped and named in the
+reply.
+
+### PUT /profile/{profile_id}/chat/selection
+
+**Body:** `{"excluded": {"skill": ["Kafka"]}}` — the full new selection, as
+the checkboxes set it. **No LLM call.** Keys the profile does not have are
+dropped; an unknown section name → **422**. Undoable like a chat turn.
+
+### POST /profile/{profile_id}/chat/undo
+
+Restores the selection from before the last change (chat turn or checkbox),
+up to 20 steps. **409** when there is nothing to undo.
+
+### POST /profile/{profile_id}/chat/save-profile
+
+**Body:** `{"profile_id": "alice-python"}` — same rule as any `profile_id`.
+
+Saves a copy of the latest profile containing **only the ticked items** as a
+**new** profile at v1. The source profile is untouched; pins (`pinned`) on items
+left out are dropped, the rest are kept. Headline, summary, contact and
+conflicts are copied as they are.
+
+**Response 200:** `{"profile_id": "alice-python", "version": 1}` ·
+**Errors:** `400` bad id, or nothing ticked in experiences, projects or skills ·
+`409` that id already exists.
+
 ## Accounts & password auth (`/auth/*`, Phase 7)
 
 Email + password sign-up/sign-in (design doc §14). The email address is the

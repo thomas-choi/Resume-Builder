@@ -4,6 +4,9 @@ import type {
   CareerProfile,
   ChatReply,
   ChatSessionView,
+  ProfileChatReply,
+  ProfileChatView,
+  ProfileSection,
   SavedCvResponse,
   IngestResponse,
   ProfileListResponse,
@@ -315,6 +318,50 @@ export function saveChatProfile(
   profileId: string,
 ): Promise<{ profile_id: string; version: number }> {
   return postJson(chatPath(tailorId, "/save-profile"), { profile_id: profileId });
+}
+
+// --- Profile chat (Phase 11) ----------------------------------------------------
+
+function profileChatPath(profileId: string, suffix = ""): string {
+  return `/profile/${encodeURIComponent(profileId)}/chat${suffix}`;
+}
+
+/** Open (or start) the chat for a profile: its tick selection and history. */
+export function getProfileChat(
+  profileId: string,
+  signal?: AbortSignal,
+): Promise<ProfileChatView> {
+  return request<ProfileChatView>(profileChatPath(profileId), { signal });
+}
+
+/** Send one message; the agent ticks/unticks profile items. */
+export function sendProfileChat(profileId: string, message: string): Promise<ProfileChatReply> {
+  return postJson<ProfileChatReply>(profileChatPath(profileId), { message });
+}
+
+/** Replace the selection by hand (checkboxes) — no LLM call. */
+export function putProfileSelection(
+  profileId: string,
+  excluded: Partial<Record<ProfileSection, string[]>>,
+): Promise<ProfileChatView> {
+  return request<ProfileChatView>(profileChatPath(profileId, "/selection"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ excluded }),
+  });
+}
+
+/** Restore the selection from before the last change. */
+export function undoProfileChat(profileId: string): Promise<ProfileChatView> {
+  return postJson<ProfileChatView>(profileChatPath(profileId, "/undo"));
+}
+
+/** Save only the ticked items as a NEW profile id. */
+export function saveProfileSelection(
+  profileId: string,
+  newProfileId: string,
+): Promise<{ profile_id: string; version: number }> {
+  return postJson(profileChatPath(profileId, "/save-profile"), { profile_id: newProfileId });
 }
 
 /**

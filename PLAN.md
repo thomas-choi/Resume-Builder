@@ -1846,6 +1846,26 @@ applier, session persistence in `chat.json`), five routes under
 `CvChatModal.tsx`. New config: `CHAT_MODEL` (defaults to `TAILORING_MODEL`),
 `CHAT_HISTORY_TURNS` (12). See TECHNICAL-DESIGN.md "CV chat (Phase 10)".
 
+## Phase 11 — Chat on the panels: Profile selection + live CV — **implemented 2026-11-26**
+
+1. **The chat drives the Profile panel.** Every profile item gets a keep
+   checkbox. The docked chat (Profile mode, available as soon as a profile is
+   loaded) ticks/unticks items on request ("keep only my Python projects"), and
+   **"Save selection as new profile"** writes only the ticked items to a new
+   profile id. The source profile is untouched.
+2. **The chat drives the CV in the Tailor panel.** The tailored CV shown in the
+   Tailor panel is the CV chat's live draft (★/⚠, Undo); Save CV as / Save
+   profile as (with pins) moved into the panel and the Phase 10 pop-up was
+   removed.
+
+Design: `src/agents/profile_chat.py` + `profile_chat_graph.py`
+(`interpret_request → apply_selection → compose_reply`, no validation node —
+selection only), `src/chains/prompts/profile_chat_prompt.py`, session in
+`profiles/{id}/chat.json`, five routes under `/profile/{profile_id}/chat*`.
+Frontend: `ChatDock.tsx` (Profile | CV modes), `CvSaveForms.tsx`,
+`lib/chatQueries.ts`. No new config (reuses `CHAT_MODEL`,
+`CHAT_HISTORY_TURNS`). See TECHNICAL-DESIGN.md "Chat on the panels (Phase 11)".
+
 ## Docs sync (every phase, mandatory per CLAUDE.md)
 
 - `TECHNICAL-DESIGN.md` — "Implementation notes" section per phase (two-graph split, JSON storage, interrupt design in Phase 4) + Mermaid diagrams of implemented graphs.

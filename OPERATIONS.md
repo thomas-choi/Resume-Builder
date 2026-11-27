@@ -60,7 +60,7 @@ VM carry a `# VM:` hint. `tests/unit/test_config.py` fails if the template and
 | `EXTRACTION_MODEL` | no | `claude-haiku-4-5-20251001` | Per-source extraction model |
 | `SYNTHESIS_MODEL` | no | `claude-sonnet-5` | Profile synthesis model |
 | `TAILORING_MODEL` | no | `claude-sonnet-5` | Job analysis + CV tailoring model |
-| `CHAT_MODEL` | no | `TAILORING_MODEL` | CV chat agent (Phase 10) — turns a chat message into structured CV edits; one call per message, plus a tailoring call for "regenerate" and validation calls for changed claims |
+| `CHAT_MODEL` | no | `TAILORING_MODEL` | CV chat agent (Phase 10) and profile chat agent (Phase 11, one call per message) — turns a chat message into structured CV edits; one call per message, plus a tailoring call for "regenerate" and validation calls for changed claims |
 | `CHAT_HISTORY_TURNS` | no | `12` | How many recent chat messages are replayed into each chat-agent call (`0` = none). Higher = better follow-ups, more tokens |
 | `COVER_LETTER_MODEL` | no | `TAILORING_MODEL` | Cover-letter model — same task and same no-fabrication rules as tailoring, so it follows that tier unless set |
 | `VALIDATION_MODEL` | no | `claude-sonnet-5` | Anti-fabrication LLM cross-check (override to `claude-opus-4-8` for max precision) |
@@ -879,6 +879,7 @@ Each `POST /tailor` execution is likewise tagged with a `tailor_id`:
 | `data/documents/{tailor_id}/tailor.json` | The run's tailored CV, validation result and cover letter — always written, even when nothing was rendered |
 | `data/documents/{tailor_id}/chat.json` | The CV chat session (Phase 10): current draft, pins, chat history, undo stack. Written on every chat turn |
 | `data/documents/{tailor_id}/saved/<name>.docx` / `.pdf` | CVs saved from the chat under a person-chosen name |
+| `data/profiles/{profile_id}/chat.json` | The profile chat session (Phase 11): which items are unticked, chat history, undo stack. Written on every chat turn or checkbox change; not a profile version |
 
 (With auth enabled every path above sits under the account's root,
 `data/users/{sha256(email)}/…`.)

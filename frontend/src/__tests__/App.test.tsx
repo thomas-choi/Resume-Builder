@@ -6,7 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import * as api from "../lib/api";
-import { profileFixture, renderWithClient, tailorFixture } from "./testUtils";
+import {
+  cvChatFixture,
+  profileChatFixture,
+  profileFixture,
+  renderWithClient,
+  tailorFixture,
+} from "./testUtils";
 
 /** A finished tailoring run — no review pause, one downloadable document. */
 const tailorResponse = tailorFixture({
@@ -47,6 +53,9 @@ describe("App session lifecycle", () => {
       versions: [1],
       profile: profileFixture(),
     }));
+    vi.spyOn(api, "getProfileChat").mockImplementation(async (profileId: string) =>
+      profileChatFixture({ profile_id: profileId }),
+    );
   });
   afterEach(() => vi.restoreAllMocks());
 
@@ -117,53 +126,49 @@ describe("App session lifecycle", () => {
     expect(screen.getByLabelText("Job post")).toHaveValue("");
   });
 
-  it("docks the CV chat bottom-left: disabled until a run, live after, reset on profile change", async () => {
+  it("docks the chat bottom-left: profile mode once loaded, CV mode after a run, reset on profile change", async () => {
     vi.spyOn(api, "tailor").mockResolvedValue(tailorResponse);
-    vi.spyOn(api, "getChat").mockResolvedValue({
-      tailor_id: "t-1",
-      profile_id: "alice",
-      profile_version: 1,
-      draft: tailorResponse.tailored_cv,
-      pins: { experiences: [], projects: [], skills: [] },
-      validation: tailorResponse.validation,
-      history: [],
-      can_undo: false,
-    });
+    vi.spyOn(api, "getChat").mockResolvedValue(
+      cvChatFixture({ draft: tailorResponse.tailored_cv, pins: { experiences: [], projects: [], skills: [] } }),
+    );
     const user = userEvent.setup();
     renderWithClient(<App />);
 
     // Always there, even before any profile is loaded.
-    const dock = screen.getByRole("complementary", { name: "CV chat" });
+    screen.getByRole("complementary", { name: "Chat" });
     expect(screen.getByLabelText("Message")).toBeDisabled();
 
+    // A loaded profile is enough for profile mode.
     await load(user, "alice");
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Profile" })).toHaveAttribute("aria-pressed", "true");
+
     await user.type(screen.getByLabelText("Job post"), "Backend engineer wanted");
     await user.click(screen.getByRole("button", { name: "Tailor CV" }));
-    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "CV" })).toHaveAttribute("aria-pressed", "true"),
+    );
+    expect(await screen.findByText(/Live CV/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull(); // no pop-up any more
 
-    await user.click(screen.getByRole("button", { name: "Refine with chat" }));
-    expect(await screen.findByRole("dialog", { name: "Refine CV" })).toBeInTheDocument();
-    expect(dock).toBeInTheDocument();
-
-    await user.keyboard("{Escape}");
     await load(user, "bob");
-    await waitFor(() => expect(screen.getByLabelText("Message")).toBeDisabled());
-    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Profile" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "CV" }));
+    expect(screen.getByLabelText("Message")).toBeDisabled();
+    expect(screen.getByText(/Tailor a CV in the Tailor panel/)).toBeInTheDocument();
   });
 
   it("says why the chat is off while a review is pending, and opens it once answered", async () => {
     vi.spyOn(api, "tailor").mockResolvedValue(tailorFixture()); // paused for review
     const resume = vi.spyOn(api, "resumeTailor").mockResolvedValue(tailorResponse);
-    vi.spyOn(api, "getChat").mockResolvedValue({
-      tailor_id: "t-1",
-      profile_id: "alice",
-      profile_version: 1,
-      draft: tailorResponse.tailored_cv,
-      pins: { experiences: [], projects: [], skills: [] },
-      validation: tailorResponse.validation,
-      history: [],
-      can_undo: false,
-    });
+    vi.spyOn(api, "getChat").mockResolvedValue(
+      cvChatFixture({ draft: tailorResponse.tailored_cv, pins: { experiences: [], projects: [], skills: [] } }),
+    );
     const user = userEvent.setup();
     renderWithClient(<App />);
 

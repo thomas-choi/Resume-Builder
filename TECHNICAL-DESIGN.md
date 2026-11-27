@@ -686,6 +686,10 @@ restating third-party recommendations as the candidate's own claims.
 
 ### CV chat — refining a tailored CV by conversation (Phase 10, 2026-11-26)
 
+> **Superseded in the UI by Phase 11** (below): the pop-up was removed — the
+> dock lives in `ChatDock.tsx` and the CV is drawn live in the Tailor panel.
+> The backend described here is unchanged.
+
 A finished tailoring run can be refined by chat. In the UI (`CvChatModal.tsx`)
 the conversation is a `ChatDock` fixed bottom-left of the Builder — always
 rendered, disabled until `App` holds a finished (not review-paused) run for the
@@ -750,6 +754,59 @@ Existing names need `overwrite`. All chat routes resolve under the caller's
 user root, so another account's `tailor_id` is a 404 (covered in
 `test_isolation.py`).
 
+### Chat on the panels — Profile selection and the live CV (Phase 11, 2026-11-26)
+
+Phase 11 moves the chat onto the panels it changes and adds a second chat that
+works on the **profile**.
+
+**One dock, two modes.** `ChatDock.tsx` (replaces `CvChatModal.tsx`; the pop-up
+is gone) has a **Profile | CV** toggle. Profile mode is usable as soon as a
+profile is loaded; CV mode once `App` holds a finished run. The dock switches to
+CV mode when a run (or a review-paused run, whose hint lives there) arrives, and
+back to Profile when it goes. Each mode has its own server-side session, and a
+reply is written straight into the React Query entry the matching panel reads
+(`lib/chatQueries.ts`: `["profileChat", profileId]`, `["chat", tailorId]`), so
+the Profile checkboxes and the Tailor panel's CV redraw without a refetch.
+
+**Profile chat = selection only.** The profile chat answers with a
+`ProfileEditPlan` of `ProfileEdit`s (`select`, `deselect`, `select_only`,
+`select_all`, `deselect_all` over a `section` and profile indices). The applier
+(`profile_chat.apply_edits`) is pure code, and the result is a
+`ProfileSelection` — the **unticked** keys per section, so an item added in a
+later version starts ticked. "Save selection as new profile" calls
+`profile_chat.subset_profile`, which only **removes** items (and pins on removed
+items) from a copy of the profile. Because no text is written, there is **no
+validation node** — the anti-fabrication property holds by construction.
+
+```mermaid
+flowchart LR
+    START --> interpret_request -->|ProfileEditPlan| apply_selection
+    apply_selection -->|"new selection, errors"| compose_reply --> END
+```
+
+Item keys are identities (as for pins): experience `"<title> at <company>"`,
+project/skill name, certification text, and for free-shaped education entries
+`profile_chat.education_key` (familiar fields joined, else sorted JSON).
+`normalize` keeps only keys the profile still has, in profile order.
+
+**Storage.** The session (`ProfileChatSession`: selection, history, undo of
+earlier selections, capped at 20) is `profiles/{id}/chat.json`, next to the
+versions; `list_versions` globs `v*.json`, so it is never mistaken for one. It
+always loads the **latest** version and, when the version changed, re-normalizes
+the selection. Like the CV chat it is persisted per turn rather than held in a
+LangGraph checkpointer, so it survives restarts. Manual checkbox changes go
+through `PUT /profile/{id}/chat/selection` (no LLM call) and share the same
+undo stack as chat turns.
+
+**Live CV in the Tailor panel.** For a finished run, `TailorPanel` reads the CV
+chat session and draws its **draft** (headline, summary, bullet diff, projects,
+skills) instead of the run's original `tailored_cv`, with ★ on pinned items and
+⚠ on flagged ones. "Save CV as" and "Save profile as (with pins)" moved from the
+pop-up into the panel (`CvSaveForms.tsx`). The documents rendered by the
+original run are still listed, labelled "as first tailored" once the chat has
+changed the CV. The CV chat backend (`cv_chat`, `cv_chat_graph`, the
+`/tailor/{id}/chat*` routes) is unchanged.
+
 ## 10. Tech stack (matches your FUND stack)
 
 - **Orchestration:** LangGraph `StateGraph`, one node per agent above, shared Pydantic state object.
@@ -766,8 +823,9 @@ the three panels above (`frontend/src/panels/`):
 | Panel | Reads/writes | Notes |
 |---|---|---|
 | `SourcesPanel` | `POST /ingest`, `GET /ingest/{job_id}/events` | Subscribes to the SSE stream *before* POSTing, so no node event is missed. Generates its own `job_id` for that reason. File inputs **accumulate** across picks (Phase 5.b) |
-| `ProfilePanel` | `GET`/`PUT /profile/{id}` | Edits a local draft (a slow save never fights the typing); each conflict's chosen value is recorded in the new `Conflict.resolution` field. Draws every stored section — contact, experience, projects, education, skills, certifications (Phase 6.d) |
-| `TailorPanel` | `POST /tailor`, `GET /document/{id}` | Side-by-side profile-vs-tailored bullet table, plus the selected projects in the order the `.docx` renders them; hands a paused run to `ReviewPanel` |
+| `ProfilePanel` | `GET`/`PUT /profile/{id}`, `GET /profile/{id}/chat`, `PUT …/chat/selection`, `POST …/chat/save-profile` | Edits a local draft (a slow save never fights the typing); each conflict's chosen value is recorded in the new `Conflict.resolution` field. Draws every stored section — contact, experience, projects, education, skills, certifications (Phase 6.d). Phase 11: a keep-checkbox on every item (shared with the profile chat) and "Save selection as new profile" |
+| `TailorPanel` | `POST /tailor`, `GET /document/{id}`, `GET /tailor/{id}/chat`, `POST …/chat/save-cv`, `POST …/chat/save-profile` | Side-by-side profile-vs-tailored bullet table, plus the selected projects in the order the `.docx` renders them; hands a paused run to `ReviewPanel`. Phase 11: for a finished run draws the CV chat's live draft (★/⚠) with the Save forms |
+| `ChatDock` | `/profile/{id}/chat*`, `/tailor/{id}/chat*` | Phase 11: fixed bottom-left; Profile / CV modes, each with its own session, history and Undo |
 | `ReviewPanel` | `POST /tailor/{id}/resume` | Per-item Keep/Remove, defaulting to Remove — the same default as the server |
 
 Two decisions worth recording:

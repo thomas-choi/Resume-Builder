@@ -3,7 +3,15 @@ import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { vi } from "vitest";
 
-import type { CareerProfile, Project, ReviewRequest, TailorResponse, UserPublic } from "../lib/types";
+import type {
+  CareerProfile,
+  ChatSessionView,
+  ProfileChatView,
+  Project,
+  ReviewRequest,
+  TailorResponse,
+  UserPublic,
+} from "../lib/types";
 
 /** Render inside a fresh QueryClient (no retries — a failure must surface now). */
 export function renderWithClient(ui: ReactElement) {
@@ -179,6 +187,41 @@ export function tailorFixture(overrides: Partial<TailorResponse> = {}): TailorRe
     review_required: true,
     review: reviewFixture(),
     review_url: "/tailor/t-1/review",
+    ...overrides,
+  };
+}
+
+/** The profile chat for {@link profileFixture} with nothing unticked. */
+export function profileChatFixture(overrides: Partial<ProfileChatView> = {}): ProfileChatView {
+  return {
+    profile_id: "alice",
+    profile_version: 2,
+    excluded: {},
+    keys: {
+      experience: ["Senior Engineer at Acme Corp"],
+      project: [],
+      skill: ["Python"],
+      education: [],
+      certification: [],
+    },
+    history: [],
+    can_undo: false,
+    ...overrides,
+  };
+}
+
+/** The CV chat for {@link tailorFixture}'s run, with the Acme role pinned. */
+export function cvChatFixture(overrides: Partial<ChatSessionView> = {}): ChatSessionView {
+  const cv = tailorFixture().tailored_cv;
+  return {
+    tailor_id: "t-1",
+    profile_id: "alice",
+    profile_version: 1,
+    draft: { ...cv, highlighted_skills: ["Python"] },
+    pins: { experiences: ["Senior Engineer at Acme Corp"], projects: [], skills: [] },
+    validation: { passed: true, needs_review: false, flags: [] },
+    history: [],
+    can_undo: false,
     ...overrides,
   };
 }

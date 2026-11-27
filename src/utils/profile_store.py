@@ -1,5 +1,8 @@
 """Versioned JSON store: data/users/{uid}/profiles/{profile_id}/v{n}.json + latest.
 
+Each profile directory may also hold ``chat.json`` — the profile chat session
+(Phase 11). It is not a version: :func:`list_versions` only globs ``v*.json``.
+
 Keyed per account (§14.8): every function takes the owner's ``email`` (the
 user-id) as its first positional argument — required and never defaulted, so a
 missed call site is a type error rather than a silent write into a shared tree.
@@ -7,6 +10,7 @@ The email is turned into the on-disk root by :func:`config.user_root`; the
 address itself never appears in a path.
 """
 
+import json
 import uuid
 from pathlib import Path
 
@@ -113,3 +117,27 @@ def list_profiles(email: str) -> list[dict]:
         )
     profiles.sort(key=lambda p: p["updated"], reverse=True)
     return profiles
+
+
+_CHAT_NAME = "chat.json"
+
+
+def chat_path(email: str, profile_id: str) -> Path:
+    """Path of a profile's chat session (existing or not)."""
+    return _profile_dir(email, profile_id) / _CHAT_NAME
+
+
+def save_chat(email: str, profile_id: str, payload: dict) -> Path:
+    """Persist a profile chat session (a serialized `ProfileChatSession`)."""
+    path = chat_path(email, profile_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def load_chat(email: str, profile_id: str) -> dict | None:
+    """Read a profile's chat session, or ``None`` if none was started."""
+    path = chat_path(email, profile_id)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
